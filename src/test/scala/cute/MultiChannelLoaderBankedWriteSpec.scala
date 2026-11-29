@@ -102,6 +102,7 @@ class MultiChannelLoaderBankedWriteSpec extends AnyFlatSpec with ChiselScalatest
         dut.io.ConfigInfo.Tensor.baseVaddr.poke(0x1000.U)
         dut.io.ConfigInfo.Tensor.stride.poke(64.U)
         dut.io.ConfigInfo.Tensor.widths.poke(Bundles.MSew.e8)
+        dut.io.ConfigInfo.Tensor.rowElements.poke(8.U)
         dut.io.ConfigInfo.Tensor.HasTail.poke(true.B)
         dut.io.ConfigInfo.Tensor.TailByteMask.poke(8.U)
         dut.io.ConfigInfo.Tensor.K_Beat_Count.poke(1.U)
