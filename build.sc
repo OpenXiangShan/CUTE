@@ -90,6 +90,12 @@ object openNCB extends SbtModule with HasChisel {
 object XSAICache extends SbtModule with HasChisel with $file.XSAICache.common.XSCacheModule {
   override def millSourcePath = millOuterCtx.millSourcePath / "XSAICache"
 
+  override def sources = T.sources {
+    val sourceRoot = millSourcePath / "src" / "main" / "scala"
+    // The ZhuJiang performance backend is only used by the ZhuJiang integration.
+    os.list(sourceRoot).filterNot(_.last == "zhujiang").map(PathRef(_))
+  }
+
   def openNCBModule: ScalaModule = openNCB
 
   def rocketModule = rocketchip
