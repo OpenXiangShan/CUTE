@@ -219,32 +219,17 @@ class CollisionAwareLocalMMUScheduler(
   io.cLoadRefill := io.collisionMasked(0) & abRefillFire
 
   for (lane <- 0 until laneCount) {
-    val selected = Wire(UInt(ownerWidth.W))
-    selected := LocalMMUSourceClass.None.U
-    for (source <- priorityOrder) {
-      when(selectedBySource(source)(lane)) {
-        selected := source.U
-      }
-    }
-
-    val selectedRequest = Wire(new MMURequestIO)
-    selectedRequest := 0.U.asTypeOf(selectedRequest)
-    for (source <- 0 until LocalMMUSourceClass.Count) {
-      when(selected === source.U) {
-        selectedRequest := io.candidates(source)(lane).bits.request
-      }
-    }
-
-    io.llc(lane).valid := selected =/= LocalMMUSourceClass.None.U
-    io.llc(lane).bits := selectedRequest
-    io.selectedOwner(lane) := selected
+    val selected = VecInit(selectedBySource.map(_(lane)))
+    val hasOwner = selected.asUInt.orR
+    io.llc(lane).valid := hasOwner
+    io.llc(lane).bits := Mux1H(selected.toSeq, io.candidates.map(_(lane).bits.request))
+    io.selectedOwner(lane) := Mux(hasOwner, OHToUInt(selected.asUInt), LocalMMUSourceClass.None.U)
 
     for (source <- 0 until LocalMMUSourceClass.Count) {
-      io.candidates(source)(lane).ready := io.llc(lane).ready && selected === source.U
+      io.candidates(source)(lane).ready := io.llc(lane).ready && selected(source)
     }
 
-    assert(PopCount((0 until LocalMMUSourceClass.Count).map(source => io.candidates(source)(lane).fire)) <= 1.U,
-      s"LocalMMU LLC lane $lane accepted multiple owners")
+    assert(PopCount(selected) <= 1.U, s"LocalMMU LLC lane $lane selected multiple owners")
   }
 
   for (source <- 0 until LocalMMUSourceClass.Count) {
