@@ -106,7 +106,7 @@ class BScaleController(implicit p: Parameters) extends CuteModule{
     // val MatrixRegDataHoldReg = RegInit(0.U.asTypeOf(MatrixRegData.bits)) // Hold data across MTE stalls.
     val MatrixRegDataHoldValid = RegInit(false.B) // Hold matrix-register data across MTE stalls to avoid rereading it.
 
-    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(MatrixRegMaxTensorDimBitSize * ScaleWidth).W))))
+    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W))))
 
     // Initialize when the task is active and the compute state machine is in init.
     when(state === s_mm_task){

@@ -111,10 +111,7 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     // val MatrixRegDataHoldReg = RegInit(0.U.asTypeOf(MatrixRegData.bits)) // Hold data across MTE stalls.
     val MatrixRegDataHoldValid = RegInit(false.B) // Hold matrix-register data across MTE stalls to avoid rereading it.
 
-    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(MatrixRegMaxTensorDimBitSize * ScaleWidth).W))))
-    for (i <- 0 until Matrix_MN){
-        bit_index(i) := ((i * ReduceGroupSize).U + K_Iterator) * (ScaleVecWidth(computeType) * 8.U)
-    }
+    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W))))
 
     // Initialize when the task is active and the compute state machine is in init.
     when(state === s_mm_task){
@@ -141,14 +138,17 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
             // MTE iterates M, then N, then K; ComputeGo advances the Max_Caculate_Iter operand requests.
             val next_addr = Wire(UInt(TrMatrixRegBankNEntries.W))
             next_addr := (M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / outsideDataWidth.U 
-            sliceid := ((M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / (ScaleWidth * ReduceGroupSize).U) % ABScaleNSlices.U
             MatrixRegRequestBankAddr.bits := next_addr
             
             // ComputeGo consumes one operand and permits the next read.
             // The SRAM read takes one cycle; hold its response if computation stalls before it arrives.
             // When ComputeGo resumes, forward the held operand to TE.
             when(io.ComputeGo && ARequestVectorCount < Max_Caculate_Iter){
-                // Calculate the operand read address.
+                // Keep the slice and lane offsets paired with this SRAM request across stalls.
+                for (i <- 0 until Matrix_MN){
+                    bit_index(i) := ((i * ReduceGroupSize).U + K_Iterator) * (ScaleVecWidth(computeType) * 8.U)
+                }
+                sliceid := ((M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / (ScaleWidth * ReduceGroupSize).U) % ABScaleNSlices.U
                 MatrixRegRequestBankAddr.valid := true.B
                 ARequestVectorCount := ARequestVectorCount + 1.U
                 N_Iterator := N_Iterator + 1.U
