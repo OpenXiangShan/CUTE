@@ -1,0 +1,94 @@
+"module: compute":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/main/scala/MatrixTE.scala
+          - src/main/scala/[ABC]DataController.scala
+          - src/main/scala/[AB]ScaleController.scala
+          - cute-fpe
+
+"module: memory":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/main/scala/*MatrixReg.scala
+          - src/main/scala/*MemoryLS.scala
+          - src/main/scala/MultiChannel*MLS.scala
+          - src/main/scala/[AB]ScaleLoader.scala
+          - src/main/scala/ABBatchSchedule.scala
+          - src/main/scala/LocalMMU.scala
+          - src/main/scala/CollisionAwareLocalMMUScheduler.scala
+          - src/main/scala/AddressBankRequestRouter.scala
+          - src/main/scala/OmegaNetworkRouter.scala
+          - src/main/scala/ResponseChannelBridge.scala
+
+"module: task control":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/main/scala/TaskController.scala
+
+"module: integration":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/main/scala/Bundles.scala
+          - src/main/scala/CUTETOP.scala
+          - src/main/scala/CUTEParameters.scala
+          - src/main/scala/CUTE2YGJK.scala
+          - src/main/scala/config_ygjk.scala
+
+"module: difftest":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/main/scala/CuteDifftest.scala
+
+"module: test":
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/test/**
+
+"module: tool":
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+          - scripts/**
+          - Makefile
+          - build.sbt
+          - '*.sc'
+          - .mill-version
+          - .gitignore
+          - .gitmodules
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.md'
+          - '**/*.rst'
+          - docs/**
+
+"note: submodule bump":
+  - changed-files:
+      - any-glob-to-any-file:
+          - .gitmodules
+          - cute-fpe
+          - rocket-chip
+          - utility
+          - XSAICache
+
+"topic: functionality":
+  - head-branch: ['^(feat(ure)?|fix)([-/]|$)']
+
+"topic: performance":
+  - head-branch: ['^perf([-/]|$)']
+
+"topic: code quality":
+  - head-branch: ['^refactor([-/]|$)']
+
+"topic: power":
+  - head-branch: ['^power([-/]|$)']
+
+"topic: area":
+  - head-branch: ['^area([-/]|$)']
+
+"topic: timing":
+  - head-branch: ['^timing([-/]|$)']
+
+"topic: ci":
+  - head-branch: ['^ci([-/]|$)']
