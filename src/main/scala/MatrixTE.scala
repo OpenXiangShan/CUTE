@@ -87,21 +87,16 @@ class MatrixTE(implicit p: Parameters) extends CuteModule{
     // }
     // io.MatrixD.valid := Matrix.map(_.map(_.ResultD.valid).reduce(_&&_)).reduce(_&&_)
 
-    // TODO: lockstep PEs return together, so a single PE valid may be sufficient.
-    // Combine readiness from all PEs.
-    // VectorA and VectorB are ready only when every PE input is ready.
-    // Lockstep execution may allow a single PE ready for timing; the full reduction makes the contract explicit.
-    val baseInputReady = Matrix(0)(0).AVector.ready && Matrix(0)(0).BVector.ready && Matrix(0)(0).CAdd.ready
-    val scaleInputReady = Matrix(0)(0).AScale.zip(Matrix(0)(0).BScale).map { case (aScale, bScale) =>
-        aScale.ready && bScale.ready
-    }.getOrElse(true.B)
-    val ReducePEInputAllReady = baseInputReady && scaleInputReady
-    io.VectorA.ready := ReducePEInputAllReady
-    io.VectorB.ready := ReducePEInputAllReady
-    io.ScaleA.foreach(_.ready := ReducePEInputAllReady)
-    io.ScaleB.foreach(_.ready := ReducePEInputAllReady)
-    io.MatrixC.ready := ReducePEInputAllReady
-    
+    // All 64 PEs have identical control. With no pending input, allow the
+    // controllers to request the first SRAM read, including for scaled formats.
+    val pe = Matrix(0)(0)
+    val operandsReady = pe.AVector.ready
+    io.VectorA.ready := operandsReady
+    io.VectorB.ready := operandsReady
+    io.MatrixC.ready := operandsReady
+    io.ScaleA.zip(pe.AScale).foreach { case (a, p) => a.ready := p.ready }
+    io.ScaleB.zip(pe.BScale).foreach { case (b, p) => b.ready := p.ready }
+
     assert(io.VectorA.fire === io.VectorB.fire, "VectorA and VectorB should be fired at the same time")
 
     if(YJPMACDebugEnable)
@@ -124,7 +119,7 @@ class MatrixTE(implicit p: Parameters) extends CuteModule{
         }
     }
     // Keep PE and data-controller iterators in lockstep; read C at the first internal K step and write D at the last.
-    io.ComputeGo := ReducePEInputAllReady
+    io.ComputeGo := operandsReady
 
     // Shallower FIFOs consume less energy.
     // Prefer forwarding results directly to AccMatrixReg.
