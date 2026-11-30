@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Run a CUTE evaluation in a clean, disposable checkout on the EDA host."""
+
+import argparse
+import fcntl
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+SCRIPTS = Path(__file__).resolve().parent
+# Use the driver revision of the generator even when evaluating older RTL.
+SRAM_GENERATOR = SCRIPTS.parent / "vlsi_mem_gen"
+TOOLS_TIMEOUT = {"timing": 24 * 3600, "power": 7 * 3600}
+NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+
+def git(checkout, *args):
+    return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
+
+
+def run_command(command, cwd, log, timeout, env):
+    with log.open("wb") as output:
+        with subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=output,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        ) as process:
+            try:
+                status = process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                os.killpg(process.pid, signal.SIGKILL)
+                raise
+            if status:
+                raise subprocess.CalledProcessError(status, command)
+
+
+def require_files(directory, names):
+    for name in names:
+        path = directory / name
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"Missing or empty evaluation output: {path}")
+
+
+def timing_metrics(directory):
+    report = (directory / "report_qor.rpt").read_text()
+    setup = re.search(
+        rf"Design\s+WNS:\s*({NUMBER})\s+TNS:\s*({NUMBER})\s+"
+        rf"Number of Violating Paths:\s*(\d+)\b", report,
+    )
+    area = re.search(rf"Design Area:\s*({NUMBER})", report)
+    if not setup or not area:
+        raise ValueError("DC QoR report is missing the design timing or area summary")
+    return {
+        "Setup WNS (ns)": -abs(float(setup[1])) if float(setup[1]) else 0,
+        "Setup TNS (ns)": -abs(float(setup[2])) if float(setup[2]) else 0,
+        "Setup violating paths": int(setup[3]),
+        "Logic area excluding SRAM (library units)": float(area[1]),
+    }
+
+
+def power_metrics(directory):
+    report = (directory / "report_power.rpt").read_text()
+    powers = {}
+    for name in ("Net Switching Power", "Cell Internal Power", "Cell Leakage Power", "Total Power"):
+        match = re.search(rf"^\s*{name}\s*=\s*({NUMBER})", report, re.MULTILINE)
+        if not match:
+            raise ValueError(f"PrimeTime report is missing {name}")
+        powers[name] = float(match[1])
+    units = (directory / "report_units.rpt").read_text()
+    unit = re.search(r"^\s*Power(?:\s+Units?)?\s*[:=]\s*([0-9A-Za-z.+-]+)", units, re.MULTILINE)
+    suffix = f" ({unit[1]})" if unit else " (report units)"
+    activity = (directory / "report_switching_activity.rpt").read_text()
+    coverage = re.search(r"^[ \t]*Nets[ \t]+(\d+)\(\s*(\d+(?:\.\d+)?)%\)", activity, re.MULTILINE)
+    if not coverage or int(coverage[1]) == 0:
+        raise ValueError("PrimeTime reported no FSDB-annotated nets")
+    return {
+        "Total power" + suffix: powers["Total Power"],
+        "Dynamic power" + suffix: powers["Net Switching Power"] + powers["Cell Internal Power"],
+        "Leakage power" + suffix: powers["Cell Leakage Power"],
+        "Nets annotated from FSDB (%)": float(coverage[2]),
+    }
+
+
+def write_blackbox_filelist(checkout, filelist, results, env):
+    build = (checkout / "build").resolve()
+    blackboxes = results / "sram-blackboxes.v"
+    run_command(
+        [sys.executable, SRAM_GENERATOR, build / "TestTop.sv.conf", "--blackbox", "-o", blackboxes],
+        checkout, results / "blackbox-srams.log", 300, env,
+    )
+    generated = blackboxes.read_text()
+    empty_module = re.compile(
+        r"\bmodule\s+([A-Za-z_][A-Za-z0-9_$]*)\s*\([^()]*\);\s*endmodule\b"
+    )
+    names = empty_module.findall(generated)
+    if not names or len(names) != len(set(names)) or empty_module.sub("", generated).strip():
+        raise ValueError("Expected unique SRAM modules with empty bodies")
+
+    behavioral_models = {(build / f"{name}.v").resolve() for name in names}
+    sources = []
+    for line in (build / "filelist.f").read_text().splitlines():
+        name = line.strip()
+        if not name:
+            continue
+        source = (build / name).resolve()
+        if source in behavioral_models:
+            continue
+        if build not in source.parents or not source.is_file():
+            raise ValueError(f"Generated RTL source is missing or outside build: {name}")
+        sources.append(source)
+    if not sources:
+        raise ValueError("The generated TestTop source list is empty")
+    sources.append(blackboxes)
+    filelist.write_text("".join(f"{path}\n" for path in sources))
+
+
+def synthesize(checkout, difftest, profile_dir, netlist, results, env):
+    outputs = ("TestTop.syn.v", "TestTop.sdc", "report_qor.rpt", "report_setup.rpt", "report_hold.rpt", "report_area.rpt")
+    if netlist.exists():
+        require_files(netlist, outputs)
+        return True
+
+    (checkout / "difftest").symlink_to(difftest, target_is_directory=True)
+    with tempfile.TemporaryDirectory(prefix=".synth-", dir=netlist.parent) as scratch:
+        dc_work = Path(scratch) / "dc"
+        dc_work.mkdir()
+        run_command(["make", "init"], checkout, results / "init.log", 3600, env)
+        use_blackboxes = env["CUTE_EDA_SRAM_MODE"] == "blackbox"
+        elaborate = ["make", "gen-test-top"]
+        if use_blackboxes:
+            elaborate.append("MEM_GEN_SEP=true")
+        run_command(elaborate, checkout, results / "elaborate.log", 3600, env)
+        require_files(checkout / "build", ("TestTop.sv", "filelist.f"))
+        filelist = dc_work / "rtl.f"
+        if use_blackboxes:
+            write_blackbox_filelist(checkout, filelist, results, env)
+        else:
+            run_command(
+                [profile_dir / "prepare-rtl", checkout / "build", filelist],
+                dc_work, results / "prepare-rtl.log", 3600, env,
+            )
+        require_files(dc_work, ("rtl.f",))
+        run_command(
+            ["dc_shell", "-f", SCRIPTS / "timing.tcl"], dc_work,
+            results / "dc.log", TOOLS_TIMEOUT["timing"],
+            dict(env, CUTE_EDA_FILELIST=str(filelist)),
+        )
+        require_files(dc_work, outputs)
+        timing_metrics(dc_work)
+        dc_work.rename(netlist)
+
+    return False
+
+
+def power(netlist, profile_dir, results, env):
+    run_command(
+        [profile_dir / "simulate", netlist / "TestTop.syn.v", results, "int8-mma"],
+        results, results / "vcs.log", 7 * 3600, env,
+    )
+    require_files(results, ("activity.fsdb", "window.json"))
+    window = json.loads((results / "window.json").read_text())
+    begin, end = window["begin_ns"], window["end_ns"]
+    scope = window["scope"]
+    if not (
+        type(begin) in (int, float) and type(end) in (int, float)
+        and math.isfinite(end) and 0 <= begin < end
+        and isinstance(scope, str) and re.fullmatch(r"[A-Za-z0-9_./\[\]-]+", scope)
+    ):
+        raise ValueError("Invalid FSDB hierarchy or analysis window")
+    run_command(
+        ["pt_shell", "-f", SCRIPTS / "power.tcl"], results, results / "pt.log", TOOLS_TIMEOUT["power"],
+        dict(
+            env, CUTE_EDA_NETLIST=str(netlist / "TestTop.syn.v"), CUTE_EDA_SDC=str(netlist / "TestTop.sdc"),
+            CUTE_EDA_FSDB=str(results / "activity.fsdb"), CUTE_EDA_WAVE_SCOPE=scope,
+            CUTE_EDA_WAVE_BEGIN=str(begin), CUTE_EDA_WAVE_END=str(end),
+        ),
+    )
+    require_files(results, ("report_power.rpt", "report_switching_activity.rpt", "report_units.rpt"))
+    return {
+        "Workload": "int8-mma",
+        "Analysis window (ns)": f"{begin}–{end}",
+        **power_metrics(results),
+    }
+
+
+def evaluate(analysis, checkout, profile_dir, cache, results):
+    revision = git(checkout, "rev-parse", "HEAD")
+    if git(checkout, "status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("The CUTE checkout has tracked changes")
+
+    profile_file = profile_dir / "profile.json"
+    profile = json.loads(profile_file.read_text())
+    clock = profile["clock_ns"]
+    if type(clock) not in (int, float) or not math.isfinite(clock) or clock <= 0:
+        raise ValueError("profile.json clock_ns must be positive")
+    for field in ("id", "corner", "toolset_id"):
+        if not isinstance(profile[field], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile[field]):
+            raise ValueError(f"Invalid profile field {field}")
+
+    difftest = Path(profile["difftest_checkout"]).resolve()
+    difftest_sha = git(difftest, "rev-parse", "HEAD")
+    if difftest_sha != profile["difftest_commit"] or git(difftest, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("The difftest checkout must be clean and match difftest_commit")
+
+    sram_mode = "blackbox" if analysis == "timing" else "macro"
+    env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    env.update(
+        CUTE_EDA_CLOCK_NS=str(clock), CUTE_EDA_CORNER=profile["corner"],
+        CUTE_EDA_LIBRARIES=str(profile_dir / "libraries.tcl"),
+        CUTE_EDA_CONSTRAINTS=str(profile_dir / "constraints.tcl"),
+        CUTE_EDA_SRAM_MODE=sram_mode,
+    )
+    inputs = [profile_file, profile_dir / "libraries.tcl", profile_dir / "constraints.tcl",
+              SCRIPTS / "timing.tcl", SCRIPTS / "run.py"]
+    if sram_mode == "blackbox":
+        inputs.append(SRAM_GENERATOR)
+    else:
+        sram_libraries = profile_dir / "power_libraries.tcl"
+        env["CUTE_EDA_SRAM_LIBRARIES"] = str(sram_libraries)
+        inputs.extend((profile_dir / "prepare-rtl", sram_libraries))
+    fingerprint = sha256(
+        f"{revision}\n{difftest_sha}\n{profile_dir}\n{sram_mode}\n".encode()
+    )
+    for item in inputs:
+        fingerprint.update(sha256(item.read_bytes()).digest())
+    key = fingerprint.hexdigest()
+
+    cache.mkdir(parents=True, exist_ok=True)
+    results.mkdir(parents=True)
+    netlist = cache / key
+    with (cache / f"{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reused = synthesize(checkout, difftest, profile_dir, netlist, results, env)
+    summary = {
+        "CUTE commit": revision, "Difftest commit": difftest_sha, "Top": "TestTop",
+        "Profile": profile["id"], "Tool and library bundle": profile["toolset_id"],
+        "Clock period (ns)": clock, "Corner": profile["corner"],
+        "SRAM implementation": (
+            "empty black boxes, SRAM area excluded" if analysis == "timing"
+            else "site-provided SRAM macro mapping"
+        ),
+        "Reused synthesis": "yes" if reused else "no",
+    }
+    if analysis == "power":
+        summary.update(power(netlist, profile_dir, results, env))
+    else:
+        summary.update(timing_metrics(netlist))
+    (results / "netlist-cache-key").write_text(key + "\n")
+    (results / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    return summary
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("analysis", choices=("timing", "power"))
+    for argument in ("checkout", "profile", "cache", "results"):
+        parser.add_argument(argument, type=lambda value: Path(value).resolve())
+    parser.add_argument("--github-summary", type=Path, help="append the evaluation summary as Markdown")
+    args = parser.parse_args()
+    summary = evaluate(args.analysis, args.checkout, args.profile, args.cache, args.results)
+    if args.github_summary is not None:
+        with args.github_summary.open("a") as output:
+            output.write("## CUTE EDA evaluation\n\n")
+            output.writelines(f"- **{name}** · {value}\n" for name, value in summary.items())
+
+
+if __name__ == "__main__":
+    main()
