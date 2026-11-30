@@ -10,3 +10,4 @@
 [submodule "XSAICache"]
 	path = XSAICache
 	url = https://github.com/OpenXiangShan/XSAICache
+	branch = master
