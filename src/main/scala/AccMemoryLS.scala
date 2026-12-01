@@ -158,6 +158,9 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     val memorystore_state = RegInit(s_store_idle)
 
     val LoadTensorBlockBaseAddr = Reg(UInt(MMUAddrWidth.W))
+    val loadRequestAddr = Reg(UInt(MMUAddrWidth.W))
+    val loadBeatBase = Reg(UInt(MMUAddrWidth.W))
+    val loadGroupBase = Reg(UInt(MMUAddrWidth.W))
     val StoreTensorBlockBaseAddr = Reg(UInt(MMUAddrWidth.W))
 
     val IsLoadConherent = RegInit(true.B)
@@ -323,6 +326,9 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     switch(memoryload_state) {
         is(s_load_init) {
             memoryload_state := s_load_working
+            loadRequestAddr := LoadTensorBlockBaseAddr
+            loadBeatBase := LoadTensorBlockBaseAddr
+            loadGroupBase := LoadTensorBlockBaseAddr
             TotalLoadSize := 0.U
             TotalRequestSize := 0.U
             CurrentLoaded_BlockTensor_M_Iter := 0.U
@@ -342,8 +348,6 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         is(s_load_working) {
             // Select the access traversal from MemoryOrder.
             // A ready request is accepted by LocalMMU, allowing the next request to proceed.
-            // Address products can be computed earlier if multiplication timing becomes critical.
-            // TODO: Account for address-generation cost when defining MemoryOrderType block traversal; address concatenation may avoid multipliers.
             // Track the state of data stored in the register.
 
             // Data layout in the accumulator register.
@@ -391,7 +395,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     CurrentLoaded_BlockTensor_N_Iter * (MAX_Fill_Times * (Tensor_MN / Matrix_MN)).U +
                     (CurrentLoaded_BlockTensor_M_Iter + Request_M_Iter_Time) / AccMatrixRegNBanks.U
 
-                ReadRequest.bits.RequestAddr := LoadTensorBlockBaseAddr + (CurrentLoaded_BlockTensor_M_Iter + Request_M_Iter_Time) * ApplicationTensor_C_Stride_M + (CurrentLoaded_BlockTensor_N_Iter << log2Ceil(outsideDataWidthByte))
+                ReadRequest.bits.RequestAddr := loadRequestAddr
 
                 // val CurrentBankID = RequestMatrixRegBankId
                 // val CurrentFIFOIndex = FromMemoryLoaderReadFIFOHead
@@ -422,13 +426,21 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     TableItem.MatrixRegisTail := RequestBeatIsTail
                     SoureceIdSearchTable(sourceId.bits) := TableItem.asUInt
 
+                    val nextBeatBase = loadBeatBase + outsideDataWidthByte.U
+                    val nextGroupBase = loadGroupBase + (ApplicationTensor_C_Stride_M << log2Ceil(Matrix_MN))
                     Request_M_Iter_Time := Request_M_Iter_Time + 1.U// Advance across consecutive banks.
+                    loadRequestAddr := loadRequestAddr + ApplicationTensor_C_Stride_M
                     when(Request_M_Iter_Time === (Matrix_MN - 1).U || (CurrentLoaded_BlockTensor_M_Iter + Request_M_Iter_Time) === LoadMatrixRegTensor_M - 1.U){
                         Request_M_Iter_Time := 0.U
                         CurrentLoaded_BlockTensor_N_Iter := CurrentLoaded_BlockTensor_N_Iter + 1.U
+                        loadRequestAddr := nextBeatBase
+                        loadBeatBase := nextBeatBase
                         when(CurrentLoaded_BlockTensor_N_Iter + 1.U === N_Beat_Count){
                             CurrentLoaded_BlockTensor_N_Iter := 0.U
                             CurrentLoaded_BlockTensor_M_Iter := CurrentLoaded_BlockTensor_M_Iter + Matrix_MN.U
+                            loadGroupBase := nextGroupBase
+                            loadBeatBase := nextGroupBase
+                            loadRequestAddr := nextGroupBase
                         }
                     }
                     // Log the number of requests issued.

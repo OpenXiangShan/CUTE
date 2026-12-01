@@ -561,6 +561,9 @@ class TrLoader1Legacy(implicit p: Parameters) extends CuteModule{
     val s_load_idle :: s_load_init :: s_load_working :: s_load_end :: Nil = Enum(4)
     val memoryload_state = RegInit(s_load_idle)
     val Tensor_Block_BaseAddr = Reg(UInt(MMUAddrWidth.W)) // Base address of the current matrix block.
+    val requestAddr = Reg(UInt(MMUAddrWidth.W))
+    val beatBase = Reg(UInt(MMUAddrWidth.W))
+    val groupBase = Reg(UInt(MMUAddrWidth.W))
 
     val Conherent = RegInit(true.B) // Coherent-access flag supplied by TaskController.
 
@@ -662,6 +665,9 @@ class TrLoader1Legacy(implicit p: Parameters) extends CuteModule{
     switch(memoryload_state) {
         is(s_load_init) {
             memoryload_state := s_load_working
+            requestAddr := Tensor_Block_BaseAddr
+            beatBase := Tensor_Block_BaseAddr
+            groupBase := Tensor_Block_BaseAddr
             TotalLoadSize := 0.U
             TotalRequestSize := 0.U
             CurrentLoaded_BlockTensor_M_Iter := 0.U
@@ -692,7 +698,7 @@ class TrLoader1Legacy(implicit p: Parameters) extends CuteModule{
             val RequestMatrixRegBankId = NormalRequestMatrixRegBankId
             val RequestMatrixRegAddr = NormalRequestMatrixRegAddr
 
-            Request.bits.RequestAddr := Tensor_Block_BaseAddr + RequestMatrixRegRowIndex * stride + (CurrentLoaded_BlockTensor_K_Iter << log2Ceil(outsideDataWidthByte))
+            Request.bits.RequestAddr := requestAddr
 
             val sourceId = Mux(Conherent,io.LocalMMUIO.ConherentRequsetSourceID,io.LocalMMUIO.nonConherentRequsetSourceID)
             Request.bits.RequestConherent := Conherent
@@ -717,15 +723,24 @@ class TrLoader1Legacy(implicit p: Parameters) extends CuteModule{
                     printf("[TrLoader1_RequestHandshake<%d>] sourceId:%d, MatrixRegBankId:%d, MatrixRegAddr:%d, RequestAddr:%x, RequestConherent:%d, RequestType_isWrite:%d, Tail:%d\n",io.DebugInfo.DebugTimeStampe,sourceId.bits,TableItem.MatrixRegBankId,TableItem.MatrixRegAddr,Request.bits.RequestAddr,Request.bits.RequestConherent,Request.bits.RequestType_isWrite,RequestBeatIsTail)
                 }
 
+                // Walk the rows within a beat, then restart at the next beat or row group.
+                val nextBeatBase = beatBase + outsideDataWidthByte.U
+                val nextGroupBase = groupBase + (stride << log2Ceil(Matrix_MN))
                 Request_M_Iter_Time := Request_M_Iter_Time + 1.U
-                    when(Request_M_Iter_Time === (Matrix_MN - 1).U || (CurrentLoaded_BlockTensor_M_Iter + Request_M_Iter_Time) === MatrixRegTensor_M - 1.U){
-                        Request_M_Iter_Time := 0.U
-                        CurrentLoaded_BlockTensor_K_Iter := CurrentLoaded_BlockTensor_K_Iter + 1.U
-                        when(CurrentLoaded_BlockTensor_K_Iter + 1.U === K_Beat_Count){
-                            CurrentLoaded_BlockTensor_K_Iter := 0.U
-                            CurrentLoaded_BlockTensor_M_Iter := CurrentLoaded_BlockTensor_M_Iter + Matrix_MN.U
-                        }
+                requestAddr := requestAddr + stride
+                when(Request_M_Iter_Time === (Matrix_MN - 1).U || (CurrentLoaded_BlockTensor_M_Iter + Request_M_Iter_Time) === MatrixRegTensor_M - 1.U){
+                    Request_M_Iter_Time := 0.U
+                    CurrentLoaded_BlockTensor_K_Iter := CurrentLoaded_BlockTensor_K_Iter + 1.U
+                    requestAddr := nextBeatBase
+                    beatBase := nextBeatBase
+                    when(CurrentLoaded_BlockTensor_K_Iter + 1.U === K_Beat_Count){
+                        CurrentLoaded_BlockTensor_K_Iter := 0.U
+                        CurrentLoaded_BlockTensor_M_Iter := CurrentLoaded_BlockTensor_M_Iter + Matrix_MN.U
+                        groupBase := nextGroupBase
+                        beatBase := nextGroupBase
+                        requestAddr := nextGroupBase
                     }
+                }
                 when(TotalRequestSize =/= MaxRequestIter){
                     TotalRequestSize := TotalRequestSize + 1.U
                 }
