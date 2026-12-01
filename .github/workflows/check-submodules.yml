@@ -1,0 +1,40 @@
+name: Check Submodules
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  check-submodules:
+    name: Check Submodules
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Check cute-fpe
+        working-directory: cute-fpe
+        run: |
+          git fetch origin refs/heads/master
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+      - name: Check rocket-chip
+        working-directory: rocket-chip
+        run: |
+          git fetch origin refs/heads/master
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+      - name: Check utility
+        working-directory: utility
+        run: |
+          git fetch origin refs/heads/master
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+      - name: Check XSAICache
+        working-directory: XSAICache
+        run: |
+          git fetch origin refs/heads/master
+          git merge-base --is-ancestor HEAD FETCH_HEAD
