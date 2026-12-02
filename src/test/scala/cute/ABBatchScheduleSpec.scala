@@ -33,7 +33,7 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
   } {
     it should s"preserve $label data identities for $mode enabled=$enabled $bridgeConfig multiplier=$multiplier K=$beats under stalls" in {
       implicit val p: Parameters = params(mode, enabled, bridgeConfig, multiplier)
-      test(new MultiChannelTrLoader(label)) { dut =>
+      test(new TrLineLoader(if (label == "trLoader0") 0 else 1, legacy = false)) { dut =>
         for (epoch <- 0 until 2) {
           // Multiplier 3 falls back with three groups, then resumes permutation
           // with two groups on the next task. Both tasks have a partial group.
@@ -59,7 +59,8 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
           cfg.LoadTaskInfo.Is_RepeatRowLoad.poke(false.B)
           cfg.PrefetchTaskId.foreach(_.poke(0.U))
           cfg.PrefetchStream.foreach(_.poke(0.U))
-          dut.io.DebugInfo.DebugTimeStampe.poke(0.U)
+          dut.io.lines.foreach(_.ready.poke(true.B))
+          cfg.Tensor.oddE4Tail.poke(false.B)
           dut.io.LocalMMUIO.ConherentRequsetSourceID.valid.poke(false.B)
           dut.io.LocalMMUIO.ConherentRequsetSourceID.bits.poke(0.U)
           dut.io.LocalMMUIO.nonConherentRequsetSourceID.valid.poke(false.B)
@@ -104,7 +105,7 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
           cfg.MicroTaskValid.poke(false.B)
           var done = false
           var cycle = 0
-          val slots = dut.outsideDataWidthByte / dut.TrMatrixRegEntryByteSize
+          val rowBits = chisel3.util.log2Ceil((dut.Tensor_MN max (2 * dut.Tensor_K)) + 1)
           val sourceAddrWidth = chisel3.util.log2Ceil(dut.TrMatrixRegBankNEntries)
           while (!done && cycle < 2000) {
             val responseBatchIds = mutable.ArrayBuffer.empty[(Int, Int)]
@@ -126,8 +127,8 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
               }
               if (resp.valid.peek().litToBoolean && resp.ready.peek().litToBoolean) {
                 val source = pending(lane).dequeue()._1
-                val reg = (source & ((BigInt(1) << sourceAddrWidth) - 1)).toInt
-                responseBatchIds += ((reg / dut.ReduceGroupSize, (reg % dut.ReduceGroupSize) / slots))
+                val pos = source >> sourceAddrWidth
+                responseBatchIds += (((pos & ((BigInt(1) << rowBits) - 1)).toInt / 8, (pos >> rowBits).toInt))
                 responseCount += 1
               }
               if (req.valid.peek().litToBoolean && ready) {
@@ -158,32 +159,25 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
                   }
                 }
                 assert(requests.add((row, beat)), "duplicate matrix request")
-                val reg = (source & ((BigInt(1) << sourceAddrWidth) - 1)).toInt
-                assert(reg == row / 8 * dut.ReduceGroupSize + beat * slots)
-                assert(((source >> sourceAddrWidth) & 7).toInt == lane)
-                assert(source.testBit(sourceAddrWidth + 3) == (beat == beats - 1))
+                assert((source >> sourceAddrWidth) == ((BigInt(beat) << rowBits) | row))
                 val payload = (0 until 64).foldLeft(BigInt(0)) { (data, byte) =>
                   data | (BigInt((row * 11 + beat * 3 + byte) & 255) << (byte * 8))
                 }
                 pending(lane).enqueue((source, payload))
               }
-              for (write <- dut.io.ToMatrixRegIO.WriteRequest(lane)) {
-                if (write.BankAddr.valid.peek().litToBoolean) {
-                  val reg = write.BankAddr.bits.peek().litValue.toInt
-                  assert(writes.add((lane, reg)), "duplicate matrix write")
-                  val row = reg / dut.ReduceGroupSize * 8 + lane
-                  val rowSlot = reg % dut.ReduceGroupSize
-                  val beat = rowSlot / slots
-                  val slot = rowSlot % slots
-                  val expected = (0 until dut.TrMatrixRegEntryByteSize).foldLeft(BigInt(0)) { (data, byte) =>
-                    data | (BigInt((row * 11 + beat * 3 + slot * dut.TrMatrixRegEntryByteSize + byte) & 255) << (byte * 8))
-                  }
-                  assert(write.Data.bits.peek().litValue == expected)
-                  val validBytes = if (beat == beats - 1)
-                    math.max(0, math.min(dut.TrMatrixRegEntryByteSize, 37 - slot * dut.TrMatrixRegEntryByteSize))
-                  else dut.TrMatrixRegEntryByteSize
-                  assert(write.NibbleMask.bits.peek().litValue == (BigInt(1) << (2 * validBytes)) - 1)
+              val line = dut.io.lines(lane)
+              if (line.valid.peek().litToBoolean) {
+                val row = line.bits.position.row.peek().litValue.toInt
+                val col = line.bits.position.column.peek().litValue.toInt
+                assert(col % 128 == 0 && row % 8 == lane)
+                val beat = col / 128
+                assert(requests((row, beat)) && writes.add((row, beat)))
+                val expected = (0 until 64).foldLeft(BigInt(0)) { (data, i) =>
+                  data | (BigInt((row * 11 + beat * 3 + i) & 255) << (8 * i))
                 }
+                line.bits.data.expect(expected.U)
+                val bytes = if (beat == beats - 1) 37 else 64
+                line.bits.mask.expect(((BigInt(1) << (2 * bytes)) - 1).U)
               }
             }
             if (responseBatchIds.size == 8) {
@@ -194,7 +188,7 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
             dut.clock.step()
             cycle += 1
           }
-          assert(done && requests.size == rows * beats && writes.size == rows * beats * slots)
+          assert(done && requests.size == rows * beats && writes == requests)
           assert(responseCount == requests.size && sameBatchEight <= aggregateEight)
           info(s"$label $mode requests=${requests.size} responses=$responseCount " +
             s"aggregate8=$aggregateEight sameBatch8=$sameBatchEight epoch=$epoch")

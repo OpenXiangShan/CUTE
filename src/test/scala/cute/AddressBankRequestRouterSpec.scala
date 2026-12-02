@@ -107,8 +107,10 @@ class AddressBankRequestRouterSpec extends AnyFlatSpec with ChiselScalatestTeste
   }
 
   it should "emit the complete trLoader0 8-row by 2-column request set" in {
-    implicit val p: Parameters = parameters
-    test(new MultiChannelTrLoader()).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+    implicit val p: Parameters = parameters.alterPartial {
+      case CuteParamsKey => parameters(CuteParamsKey).copy(Tensor_K = 128)
+    }
+    test(new TrLineLoader(0, legacy = false)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
       val base = BigInt(0x2000)
       val stride = BigInt(128)
       dut.io.ConfigInfo.Tensor.baseVaddr.poke(base.U)
@@ -127,7 +129,7 @@ class AddressBankRequestRouterSpec extends AnyFlatSpec with ChiselScalatestTeste
       dut.io.ConfigInfo.Is_Transpose.poke(false.B)
       dut.io.ConfigInfo.MicroTaskValid.poke(false.B)
       dut.io.ConfigInfo.MicroTaskEndReady.poke(true.B)
-      dut.io.DebugInfo.DebugTimeStampe.poke(0.U)
+      dut.io.lines.foreach(_.ready.poke(true.B))
       dut.io.LocalMMUIO.ConherentRequsetSourceID.valid.poke(false.B)
       dut.io.LocalMMUIO.ConherentRequsetSourceID.bits.poke(0.U)
       dut.io.LocalMMUIO.nonConherentRequsetSourceID.valid.poke(false.B)
@@ -170,8 +172,8 @@ class AddressBankRequestRouterSpec extends AnyFlatSpec with ChiselScalatestTeste
         column <- 0 until 2
       } yield {
         val address = base + row * stride + column * dut.outsideDataWidthByte
-        val regAddr = column * (dut.outsideDataWidthByte / dut.TrMatrixRegEntryByteSize)
-        val source = (BigInt(row) << regAddrWidth) | regAddr
+        val rowBits = chisel3.util.log2Ceil((dut.Tensor_MN max (2 * dut.Tensor_K)) + 1)
+        val source = ((BigInt(column) << rowBits) | row) << regAddrWidth
         address -> source
       }).toSet
       assert(observed.size == 16)
