@@ -78,7 +78,7 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
     }
 
     val allocatedBusy = RegInit(VecInit(Seq.fill(LLCSourceMaxNum)(false.B)))
-    val allocatedTag = RegInit(VecInit(Seq.fill(LLCSourceMaxNum)(0.U(SourceTagWidth.W))))
+    val allocatedTag = Reg(Vec(LLCSourceMaxNum, UInt(SourceTagWidth.W)))
     val allocatedId = Wire(UInt(LLCSourceMaxNumBitSize.W))
     allocatedId := 0.U
     for (i <- 0 until LLCSourceMaxNum) {
