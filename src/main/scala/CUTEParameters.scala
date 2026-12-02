@@ -175,24 +175,7 @@ class WithCuteParams(cuteParams: CuteParams) extends Config((site, here, up) => 
     case CuteParamsKey => cuteParams
 })
 
-case object MteComputeType extends Field[UInt] {
-    val ComputeTypeBitWidth = 4
-    val ComputeTypeUndef = 15.U(ComputeTypeBitWidth.W)
-
-    val I8I8I32 = 0.U(ComputeTypeBitWidth.W)
-    val F16F16F32 = 1.U(ComputeTypeBitWidth.W)
-    val BF16BF16F32 = 2.U(ComputeTypeBitWidth.W)
-    val TF32TF32F32 = 3.U(ComputeTypeBitWidth.W)
-    val I8U8I32 = 4.U(ComputeTypeBitWidth.W)
-    val U8I8I32 = 5.U(ComputeTypeBitWidth.W)
-    val U8U8I32 = 6.U(ComputeTypeBitWidth.W)
-    val Mxfp8e4m3F32 = 7.U(ComputeTypeBitWidth.W)
-    val Mxfp8e5m2F32 = 8.U(ComputeTypeBitWidth.W)
-    val Nvfp4F32 = 9.U(ComputeTypeBitWidth.W)
-    val Mxfp4F32 = 10.U(ComputeTypeBitWidth.W)
-    val Fp8e4m3F32 = 11.U(ComputeTypeBitWidth.W)
-    val Fp8e5m2F32 = 12.U(ComputeTypeBitWidth.W)
-}
+case object MteComputeType extends Field[UInt] with FpeWireCodes
 
 case class MatrixIsaParams(
     enableInt4Int32: Boolean = false,
@@ -209,53 +192,37 @@ case class MatrixIsaParams(
     enableMxfp4Fp32: Boolean = false,
     enableMxfp8Fp32: Boolean = false,
     enableNvfp4Fp32: Boolean = false,
+    fpeOps: Option[Set[FpeOp.Value]] = None,
 ) {
     assert(enableInt84Int32 == false, "enableInt84Int32 is not supported now")
     assert(enableFp32Fp32 == false, "enableFp32Fp32 is not supported now")
 
-    def enableMatrix: Boolean =
-        enableInt4Int32 || enableInt8Int32 || enableInt84Int32 ||
-        enableFp8Fp32 || enableFp8Fp16 || enableFp8Bf16 ||
-        enableFp16Fp16 || enableBf16Fp32 || enableFp16Fp32 ||
-        enableFp32Fp32 || enableTf32Fp32 ||
-        enableMxfp4Fp32 || enableMxfp8Fp32 || enableNvfp4Fp32
-    
-    def enable4BitSrc: Boolean =
-        enableInt4Int32 || enableMxfp4Fp32 || enableNvfp4Fp32
+    // Legacy ISA group flags supply the default selection. An explicit set is authoritative.
+    lazy val fpeConfig: CuteFpeConfig = {
+        import FpeOp._
+        val groups = Seq(
+            enableInt8Int32 -> Int8, enableInt4Int32 -> Int4, enableFp8Fp32 -> Fp8,
+            enableBf16Fp32 -> Set(BF16BF16F32), enableFp16Fp32 -> Set(F16F16F32),
+            enableTf32Fp32 -> Set(TF32TF32F32), enableMxfp8Fp32 -> MxFp8,
+            enableMxfp4Fp32 -> Set(Mxfp4F32), enableNvfp4Fp32 -> Set(Nvfp4F32))
+        CuteFpeConfig(fpeOps.getOrElse(groups.collect { case (true, ops) => ops }.flatten.toSet))
+    }
 
-    def enable8BitSrc: Boolean =
-        enableInt8Int32 || enableInt84Int32 ||
-        enableFp8Fp32 || enableFp8Fp16 || enableFp8Bf16 ||
-        enableMxfp8Fp32
-    
-    def enable16BitSrc: Boolean =
-        enableFp16Fp16 || enableBf16Fp32 || enableFp16Fp32
-    
-    def enable32BitSrc: Boolean =
-        enableFp32Fp32 || enableTf32Fp32
-    
+    def enableMatrix: Boolean = enable32BitDst || enable16BitDst
+    def enable4BitSrc: Boolean = fpeConfig.hasAny(FpeOp.Int4 ++ FpeOp.Block4)
+    def enable8BitSrc: Boolean = fpeConfig.hasAny(FpeOp.Int8 ++ FpeOp.Fp8 ++ FpeOp.MxFp8 ++ FpeOp.MxFp6) ||
+        enableInt84Int32 || enableFp8Fp16 || enableFp8Bf16
+    def enable16BitSrc: Boolean = enableFp16Fp16 ||
+        fpeConfig.hasAny(Set(FpeOp.F16F16F32, FpeOp.BF16BF16F32))
+    def enable32BitSrc: Boolean = enableFp32Fp32 || fpeConfig.enableTf32Fp32
     def enable64BitSrc: Boolean = false
-
     def enable4BitDst: Boolean = false
-    
     def enable8BitDst: Boolean = false
-
-    def enable16BitDst: Boolean =
-        enableFp8Fp16 || enableFp8Bf16 || enableFp16Fp16
-    
-    def enable32BitDst: Boolean =
-        enableInt4Int32 || enableInt8Int32 || enableInt84Int32 ||
-        enableFp8Fp32 ||
-        enableBf16Fp32 || enableFp16Fp32 ||
-        enableFp32Fp32 ||
-        enableTf32Fp32
-    
+    def enable16BitDst: Boolean = enableFp8Fp16 || enableFp8Bf16 || enableFp16Fp16
+    def enable32BitDst: Boolean = fpeConfig.enabledOps.nonEmpty || enableFp32Fp32 || enableInt84Int32
     def enable64BitDst: Boolean = false
-
-    def enableScalingFactor: Boolean =
-        enableNvfp4Fp32 || enableMxfp4Fp32 || enableMxfp8Fp32
-    def enableFp4withsf: Boolean =
-        enableNvfp4Fp32 || enableMxfp4Fp32
+    def enableScalingFactor: Boolean = fpeConfig.enableScalingFactor
+    def enableFp4withsf: Boolean = fpeConfig.enableFp4withsf
 }
 
 trait CuteParamsKey{
@@ -778,14 +745,7 @@ case class CuteParams(
     require((FPEparams.MinDataTypeWidth == 4), "FPEparams.MinDataTypeWidth must be 4")
     require((FPEparams.ScaleElementWidth == 8), "FPEparams.ScaleElementWidth must be 8")
 
-    def cuteFpeConfig: CuteFpeConfig = CuteFpeConfig(
-        enableInt8Int32 = MatrixExtension.enableInt8Int32,
-        enableTf32Fp32 = MatrixExtension.enableTf32Fp32,
-        enableFp16Fp32 = MatrixExtension.enableFp16Fp32,
-        enableMxfp4Fp32 = MatrixExtension.enableMxfp4Fp32,
-        enableMxfp8Fp32 = MatrixExtension.enableMxfp8Fp32,
-        enableNvfp4Fp32 = MatrixExtension.enableNvfp4Fp32
-    )
+    def cuteFpeConfig: CuteFpeConfig = MatrixExtension.fpeConfig
     def cuteFpeParams: CuteFpeParameters = CuteFpeParametersFromCuteParams(this)
 
     def outsideDataWidthByte = outsideDataWidth / 8
@@ -858,11 +818,11 @@ trait HasCuteParams {
     def cuteMatrixExtension: MatrixIsaParams = cuteParams.MatrixExtension
     def cuteFpeConfig: CuteFpeConfig = cuteParams.cuteFpeConfig
 
-    def enableMteInt8: Boolean = cuteMatrixExtension.enableInt8Int32
-    def enableMteFp8: Boolean = cuteMatrixExtension.enableFp8Fp32
-    def enableMteFp16: Boolean = cuteMatrixExtension.enableFp16Fp32 || cuteMatrixExtension.enableFp16Fp16
-    def enableMteBf16: Boolean = cuteMatrixExtension.enableBf16Fp32
-    def enableMteTf32: Boolean = cuteMatrixExtension.enableTf32Fp32
+    def enableMteInt8: Boolean = cuteFpeConfig.enableInt8Int32
+    def enableMteFp8: Boolean = cuteFpeConfig.hasAny(FpeOp.Fp8)
+    def enableMteFp16: Boolean = cuteFpeConfig.enableFp16Fp32 || cuteMatrixExtension.enableFp16Fp16
+    def enableMteBf16: Boolean = cuteFpeConfig.enabledOps(FpeOp.BF16BF16F32)
+    def enableMteTf32: Boolean = cuteFpeConfig.enableTf32Fp32
     def enableMteNvfp4: Boolean = false
     def enableMteMxfp8: Boolean = false
     def enableMteMxfp4: Boolean = false
@@ -1019,10 +979,10 @@ trait HasCuteParams {
         val scaleVecWidth = Wire(UInt(4.W))
         scaleVecWidth := 0.U
         switch(computeType){
-        is (MteComputeType.Mxfp8e4m3F32) { scaleVecWidth := (ReduceWidthByte * 8 / 8 / 32).U }
-        is (MteComputeType.Mxfp8e5m2F32) { scaleVecWidth := (ReduceWidthByte * 8 / 8 / 32).U }
+        is (MteComputeType.Mxfp8e4m3F32, MteComputeType.Mxfp8e5m2F32,
+            MteComputeType.Mxfp6e3m2F32, MteComputeType.Mxfp6e2m3F32) { scaleVecWidth := (ReduceWidthByte / 32).U }
         is (MteComputeType.Nvfp4F32) { scaleVecWidth := (ReduceWidthByte * 8 / 4 / 16).U }
-        is (MteComputeType.Mxfp4F32) { scaleVecWidth := (ReduceWidthByte * 8 / 4 / 32).U }
+        is (MteComputeType.Mxfp4F32, MteComputeType.Mxint4F32) { scaleVecWidth := (ReduceWidthByte * 8 / 4 / 32).U }
         }
         scaleVecWidth
     }
@@ -1560,129 +1520,20 @@ class MMU2TLIO(implicit p: Parameters) extends CuteBundle{
 }
 
 class FReducePEDataType {
-//0:Int8, 1:FP16, 2:BF16, 3:TF32, 4:I8 * UI8, 5:UI8 * I8, 6:UI8 * UI8
-    def AdataByteWidth(computeType : UInt) : UInt = {
-        val dataByteWidth = Wire(UInt(3.W))
-        dataByteWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.F16F16F32)  { dataByteWidth := 2.U }
-        is (MteComputeType.BF16BF16F32) { dataByteWidth := 2.U }
-        is (MteComputeType.TF32TF32F32) { dataByteWidth := 4.U }
-        is (MteComputeType.I8U8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.U8I8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.U8U8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Fp8e4m3F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Fp8e5m2F32) { dataByteWidth := 1.U }
-        }
-        dataByteWidth
+    private val all = CuteFpeConfig(FpeOp.values.toSet)
+    def AdataBitWidth(code: UInt): UInt = {
+        import FpeOp._
+        MuxCase(0.U(6.W), Seq(
+            all.matches(code, Int4 ++ Block4) -> 4.U,
+            all.matches(code, Int8 ++ Fp8 ++ MxFp8 ++ MxFp6) -> 8.U,
+            all.is(code, F16F16F32, BF16BF16F32) -> 16.U,
+            all.is(code, TF32TF32F32) -> 32.U))
     }
-
-    def BdataByteWidth(computeType : UInt) : UInt = {
-        val dataByteWidth = Wire(UInt(3.W))
-        dataByteWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.F16F16F32)  { dataByteWidth := 2.U }
-        is (MteComputeType.BF16BF16F32) { dataByteWidth := 2.U }
-        is (MteComputeType.TF32TF32F32) { dataByteWidth := 4.U }
-        is (MteComputeType.I8U8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.U8I8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.U8U8I32) { dataByteWidth := 1.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Fp8e4m3F32) { dataByteWidth := 1.U }
-        is (MteComputeType.Fp8e5m2F32) { dataByteWidth := 1.U }
-        }
-        dataByteWidth
-    }
-
-    def AdataBitWidth(computeType : UInt) : UInt = {
-        val dataBitWidth = Wire(UInt(6.W))
-        dataBitWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.F16F16F32)  { dataBitWidth := 16.U }
-        is (MteComputeType.BF16BF16F32) { dataBitWidth := 16.U }
-        is (MteComputeType.TF32TF32F32) { dataBitWidth := 32.U }
-        is (MteComputeType.I8U8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.U8I8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.U8U8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Nvfp4F32) { dataBitWidth := 4.U }
-        is (MteComputeType.Mxfp4F32) { dataBitWidth := 4.U }
-        is (MteComputeType.Fp8e4m3F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Fp8e5m2F32) { dataBitWidth := 8.U }
-        }
-        dataBitWidth
-    }
-
-    def BdataBitWidth(computeType : UInt) : UInt = {
-        val dataBitWidth = Wire(UInt(6.W))
-        dataBitWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.F16F16F32) { dataBitWidth := 16.U }
-        is (MteComputeType.BF16BF16F32) { dataBitWidth := 16.U }
-        is (MteComputeType.TF32TF32F32) { dataBitWidth := 32.U }
-        is (MteComputeType.I8U8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.U8I8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.U8U8I32) { dataBitWidth := 8.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Nvfp4F32) { dataBitWidth := 4.U }
-        is (MteComputeType.Mxfp4F32) { dataBitWidth := 4.U }
-        is (MteComputeType.Fp8e4m3F32) { dataBitWidth := 8.U }
-        is (MteComputeType.Fp8e5m2F32) { dataBitWidth := 8.U }
-        }
-        dataBitWidth
-    }
-
-    def CdataByteWidth(computeType : UInt) : UInt = {
-        val dataByteWidth = Wire(UInt(3.W))
-        dataByteWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.F16F16F32) { dataByteWidth := 4.U }
-        is (MteComputeType.BF16BF16F32) { dataByteWidth := 4.U }
-        is (MteComputeType.TF32TF32F32) { dataByteWidth := 4.U }
-        is (MteComputeType.I8U8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.U8I8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.U8U8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Nvfp4F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp4F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Fp8e4m3F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Fp8e5m2F32) { dataByteWidth := 4.U }
-        }
-        dataByteWidth
-    }
-
-    def DdataByteWidth(computeType : UInt) : UInt = {
-        val dataByteWidth = Wire(UInt(3.W))
-        dataByteWidth := 0.U
-        switch(computeType){
-        is (MteComputeType.I8I8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.F16F16F32) { dataByteWidth := 4.U }
-        is (MteComputeType.BF16BF16F32) { dataByteWidth := 4.U }
-        is (MteComputeType.TF32TF32F32) { dataByteWidth := 4.U }
-        is (MteComputeType.I8U8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.U8I8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.U8U8I32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp8e4m3F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp8e5m2F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Nvfp4F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Mxfp4F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Fp8e4m3F32) { dataByteWidth := 4.U }
-        is (MteComputeType.Fp8e5m2F32) { dataByteWidth := 4.U }
-        }
-        dataByteWidth
-    }
-
+    def BdataBitWidth(code: UInt): UInt = AdataBitWidth(code)
+    def AdataByteWidth(code: UInt): UInt = AdataBitWidth(code) >> 3
+    def BdataByteWidth(code: UInt): UInt = AdataByteWidth(code)
+    def CdataByteWidth(code: UInt): UInt = Mux(all.accepts(code), 4.U(3.W), 0.U)
+    def DdataByteWidth(code: UInt): UInt = CdataByteWidth(code)
 }
 
 //data type template class

@@ -102,7 +102,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     cfg.computeType := MteComputeType.ComputeTypeUndef
     cfg.Is_Transpose := false.B
     cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := false.B
+    cfg.MicroTaskEndReady := true.B
   }
 
   io.BDC_MicroTask_Config.dataType := 0.U
@@ -122,7 +122,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     cfg.computeType := MteComputeType.ComputeTypeUndef
     cfg.Is_Transpose := false.B
     cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := false.B
+    cfg.MicroTaskEndReady := true.B
   }
 
   io.CDC_MicroTask_Config.ApplicationTensor_C.dataType := 0.U
@@ -517,7 +517,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val deqOpKind = Wire(TaskCtrlOpKind())
   deqOpKind := TaskCtrlOpKind.NopLike
   when(deqIsMma) {
-    deqOpKind := TaskCtrlOpKind.Compute
+    val supported = decodeMmaComputeType(decodeMma(deqCtrl)) =/= MteComputeType.ComputeTypeUndef
+    when(deqValid) { assert(supported, "Unsupported CUTE MMA operation") }
+    when(supported) { deqOpKind := TaskCtrlOpKind.Compute }
   }.elsewhen(deqIsLsu && deqLsu.ls === 1.U) {
     deqOpKind := TaskCtrlOpKind.Store
   }.elsewhen(deqIsLoad && deqLoadSelOneHot && deqLsu.isA) {
@@ -544,6 +546,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   def trLoadReady(lsu: AmuLsuIO): Bool =
     Mux(lsu.transpose, trLoader0Ready, trLoader1Ready || trLoader0Ready)
 
+  val scaleControllersReady = io.ASC_MicroTask_Config.zip(io.BSC_MicroTask_Config).map { case (a, b) =>
+    a.MicroTaskReady && b.MicroTaskReady
+  }.getOrElse(true.B)
   val readyBySlot = Wire(Vec(WinDepth, Bool()))
   readyBySlot.foreach(_ := false.B)
   for (slotIdx <- 0 until WinDepth) {
@@ -572,7 +577,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(slotPayload.entry.ctrl).isacc,
           !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady,
           !fuTrStorer0.busy),
-        TaskCtrlOpKind.Compute.asUInt -> (!fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady && io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady),
+        TaskCtrlOpKind.Compute.asUInt -> (!fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady && io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady),
         TaskCtrlOpKind.Release.asUInt -> true.B,
         TaskCtrlOpKind.NopLike.asUInt -> true.B
       )),
@@ -694,41 +699,22 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   private def decodeMmaComputeType(mma: AmuMmaIO): UInt = {
-    val computeType = WireInit(MteComputeType.ComputeTypeUndef)
-    when(mma.isfp) {
-      when(mma.types1 === "b001".U && mma.types2 === "b001".U) {
-        computeType := MteComputeType.F16F16F32
-      }.elsewhen(mma.types1 === "b000".U && mma.types2 === "b000".U) {
-        computeType := MteComputeType.Fp8e5m2F32
-      }.elsewhen(mma.types1 === "b100".U && mma.types2 === "b100".U) {
-        computeType := MteComputeType.Fp8e4m3F32
-      }.elsewhen(mma.types1 === "b101".U && mma.types2 === "b101".U) {
-        computeType := MteComputeType.BF16BF16F32
-      }.elsewhen(mma.types1 === "b010".U && mma.types2 === "b010".U) {
-        computeType := MteComputeType.ComputeTypeUndef // FP32FP32FP32 is unsupported.
-      }.elsewhen(mma.types1 === "b110".U && mma.types2 === "b110".U) {
-        computeType := MteComputeType.TF32TF32F32
-      }.elsewhen(mma.types1 === "b011".U && mma.types2 === "b011".U) {
-        computeType := MteComputeType.Nvfp4F32
-      }.otherwise {
-        computeType := MteComputeType.ComputeTypeUndef
-      }
-    }.otherwise {
-      if (enableMteInt8) {
-        when(mma.types1 === "b000".U && mma.types2 === "b000".U) {
-          computeType := MteComputeType.U8U8I32
-        }.elsewhen(mma.types1 === "b100".U && mma.types2 === "b000".U) {
-          computeType := MteComputeType.I8U8I32
-        }.elsewhen(mma.types1 === "b000".U && mma.types2 === "b100".U) {
-          computeType := MteComputeType.U8I8I32
-        }.elsewhen(mma.types1 === "b100".U && mma.types2 === "b100".U) {
-          computeType := MteComputeType.I8I8I32
-        }.otherwise {
-          computeType := MteComputeType.ComputeTypeUndef
-        }
-      }
-    }
-    computeType
+    import FpeOp._
+    // AmuMmaIO encodes source width and signedness in each three-bit field.
+    // MX formats without a packet encoding can still be selected at MatrixTE.
+    val encodings = Seq(
+      (false, 0, 0, U8U8I32), (false, 4, 0, I8U8I32),
+      (false, 0, 4, U8I8I32), (false, 4, 4, I8I8I32),
+      (false, 3, 3, U4U4I32), (false, 7, 3, I4U4I32),
+      (false, 3, 7, U4I4I32), (false, 7, 7, I4I4I32),
+      (true, 0, 0, Fp8e5m2F32), (true, 4, 4, Fp8e4m3F32),
+      (true, 1, 1, F16F16F32), (true, 5, 5, BF16BF16F32),
+      (true, 6, 6, TF32TF32F32), (true, 3, 3, Nvfp4F32))
+    MuxLookup(Cat(mma.isfp, mma.types1, mma.types2), MteComputeType.ComputeTypeUndef)(
+      encodings.collect { case (fp, a, b, op) if cuteFpeConfig.enabledOps(op) =>
+        (((if (fp) 64 else 0) | (a << 3) | b).U(7.W), op.id.U(FpeOp.Width.W))
+      })
+
   }
 
   if (EnableMatrixPrefetch) {
@@ -1047,6 +1033,23 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         if (EnableDifftest) {
           io.CDC_MicroTask_Config.pc.get := issueCtrl.pc.get
           io.CDC_MicroTask_Config.coreid.get := issueCtrl.coreid.get
+        }
+
+        io.ASC_MicroTask_Config.foreach { cfg =>
+          cfg.MatrixRegTensor_M := mVal
+          cfg.MatrixRegTensor_N := nVal
+          cfg.MatrixRegTensor_K := kVal / ReduceWidthByte.U
+          cfg.MatrixRegId := aReg
+          cfg.computeType := mmaComputeType
+          cfg.MicroTaskValid := cuteFpeConfig.needsScale(mmaComputeType)
+        }
+        io.BSC_MicroTask_Config.foreach { cfg =>
+          cfg.MatrixRegTensor_M := mVal
+          cfg.MatrixRegTensor_N := nVal
+          cfg.MatrixRegTensor_K := kVal / ReduceWidthByte.U
+          cfg.MatrixRegId := bReg
+          cfg.computeType := mmaComputeType
+          cfg.MicroTaskValid := cuteFpeConfig.needsScale(mmaComputeType)
         }
 
         io.MTE_MicroTask_Config.MicroTaskValid := true.B

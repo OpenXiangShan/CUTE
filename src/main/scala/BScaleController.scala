@@ -42,7 +42,6 @@ class BScaleController(implicit p: Parameters) extends CuteModule{
     val CurrentSpadId = RegInit(0.U(1.W))
     io.SpadId := CurrentSpadId
 
-    assert(io.ComputeGo === io.ScaleB.ready)
 
     // Print state for debugging.
     when(ConfigInfo.MicroTaskValid && ConfigInfo.MicroTaskReady)// The current task configuration is valid.
@@ -107,7 +106,7 @@ class BScaleController(implicit p: Parameters) extends CuteModule{
     // val MatrixRegDataHoldReg = RegInit(0.U.asTypeOf(MatrixRegData.bits)) // Hold data across MTE stalls.
     val MatrixRegDataHoldValid = RegInit(false.B) // Hold matrix-register data across MTE stalls to avoid rereading it.
 
-    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(MatrixRegMaxTensorDimBitSize * ScaleWidth).W))))
+    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W))))
 
     // Initialize when the task is active and the compute state machine is in init.
     when(state === s_mm_task){
@@ -180,7 +179,7 @@ class BScaleController(implicit p: Parameters) extends CuteModule{
                     val mxfp8SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / mxfp8ScaleWidth.U
                     val mxfp4SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / mxfp4ScaleWidth.U
                     val nvfp4SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / nvfp4ScaleWidth.U
-                    scaleb_vec(i) := Mux(computeType === MteComputeType.Mxfp8e4m3F32 || computeType === MteComputeType.Mxfp8e5m2F32, mxfp8ScaleSlut(mxfp8SlutId), Mux(computeType === MteComputeType.Mxfp4F32, mxfp4ScaleSlut(mxfp4SlutId), nvfp4ScaleSlut(nvfp4SlutId))).asUInt.pad(ScaleWidth)
+                    scaleb_vec(i) := Mux(cuteFpeConfig.matches(computeType, FpeOp.MxFp8 ++ FpeOp.MxFp6), mxfp8ScaleSlut(mxfp8SlutId), Mux(cuteFpeConfig.is(computeType, FpeOp.Mxfp4F32, FpeOp.Mxint4F32), mxfp4ScaleSlut(mxfp4SlutId), nvfp4ScaleSlut(nvfp4SlutId))).asUInt.pad(ScaleWidth)
                 }
             }
 
@@ -201,12 +200,12 @@ class BScaleController(implicit p: Parameters) extends CuteModule{
                 {
                     printf("[BDataController<%d>]BDataController: BVectorCount is %d,BVector is %d\n",io.DebugInfo.DebugTimeStampe, BVectorCount,io.ScaleB.bits)
                 }
-            }.elsewhen(io.ScaleB.valid && !io.ScaleB.ready && !io.ComputeGo && MatrixRegData.valid){
+            }.elsewhen(io.ScaleB.valid && !io.ScaleB.ready && MatrixRegData.valid){
                 // Hold matrix-register data when it cannot be consumed.
                 // Capture data only when the SRAM response is valid.
                 MatrixRegDataHoldReg := MatrixRegData.bits
                 MatrixRegDataHoldValid := true.B
-            }.elsewhen(io.ScaleB.valid && !io.ScaleB.ready && !io.ComputeGo && MatrixRegDataHoldValid)
+            }.elsewhen(io.ScaleB.valid && !io.ScaleB.ready && MatrixRegDataHoldValid)
             {
                 // Keep the held operand while computation remains stalled.
                 MatrixRegDataHoldReg := MatrixRegDataHoldReg

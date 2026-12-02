@@ -47,7 +47,6 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     val CurrentSpadId = RegInit(0.U(1.W))
     io.SpadId := CurrentSpadId
 
-    assert(io.ComputeGo === io.ScaleA.ready)
 
     // Print state for debugging.
     when(ConfigInfo.MicroTaskValid && ConfigInfo.MicroTaskReady)// The current task configuration is valid.
@@ -112,10 +111,7 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     // val MatrixRegDataHoldReg = RegInit(0.U.asTypeOf(MatrixRegData.bits)) // Hold data across MTE stalls.
     val MatrixRegDataHoldValid = RegInit(false.B) // Hold matrix-register data across MTE stalls to avoid rereading it.
 
-    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(MatrixRegMaxTensorDimBitSize * ScaleWidth).W))))
-    for (i <- 0 until Matrix_MN){
-        bit_index(i) := ((i * ReduceGroupSize).U + K_Iterator) * (ScaleVecWidth(computeType) * 8.U)
-    }
+    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W))))
 
     // Initialize when the task is active and the compute state machine is in init.
     when(state === s_mm_task){
@@ -142,14 +138,17 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
             // MTE iterates M, then N, then K; ComputeGo advances the Max_Caculate_Iter operand requests.
             val next_addr = Wire(UInt(TrMatrixRegBankNEntries.W))
             next_addr := (M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / outsideDataWidth.U 
-            sliceid := ((M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / (ScaleWidth * ReduceGroupSize).U) % ABScaleNSlices.U
             MatrixRegRequestBankAddr.bits := next_addr
             
             // ComputeGo consumes one operand and permits the next read.
             // The SRAM read takes one cycle; hold its response if computation stalls before it arrives.
             // When ComputeGo resumes, forward the held operand to TE.
             when(io.ComputeGo && ARequestVectorCount < Max_Caculate_Iter){
-                // Calculate the operand read address.
+                // Keep the slice and lane offsets paired with this SRAM request across stalls.
+                for (i <- 0 until Matrix_MN){
+                    bit_index(i) := ((i * ReduceGroupSize).U + K_Iterator) * (ScaleVecWidth(computeType) * 8.U)
+                }
+                sliceid := ((M_Iterator * Matrix_MN.U * K_IteratorMax) * ScaleVecWidth(computeType) * 8.U / (ScaleWidth * ReduceGroupSize).U) % ABScaleNSlices.U
                 MatrixRegRequestBankAddr.valid := true.B
                 ARequestVectorCount := ARequestVectorCount + 1.U
                 N_Iterator := N_Iterator + 1.U
@@ -182,7 +181,7 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
                     val mxfp8SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / mxfp8ScaleWidth.U// Power-of-two modulo selects low bits; division becomes a right shift.
                     val mxfp4SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / mxfp4ScaleWidth.U// Power-of-two modulo selects low bits; division becomes a right shift.
                     val nvfp4SlutId = (bit_index(i) % (ScaleWidth * ReduceGroupSize).U) / nvfp4ScaleWidth.U// Power-of-two modulo selects low bits; division becomes a right shift.
-                    scalea_vec(i) := Mux(computeType === MteComputeType.Mxfp8e4m3F32 || computeType === MteComputeType.Mxfp8e5m2F32, mxfp8ScaleSlut(mxfp8SlutId), Mux(computeType === MteComputeType.Mxfp4F32, mxfp4ScaleSlut(mxfp4SlutId), nvfp4ScaleSlut(nvfp4SlutId))).asUInt.pad(ScaleWidth)
+                    scalea_vec(i) := Mux(cuteFpeConfig.matches(computeType, FpeOp.MxFp8 ++ FpeOp.MxFp6), mxfp8ScaleSlut(mxfp8SlutId), Mux(cuteFpeConfig.is(computeType, FpeOp.Mxfp4F32, FpeOp.Mxint4F32), mxfp4ScaleSlut(mxfp4SlutId), nvfp4ScaleSlut(nvfp4SlutId))).asUInt.pad(ScaleWidth)
                 }
             }
 
@@ -203,12 +202,12 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
                 {
                     printf("[BDataController<%d>]BDataController: AVectorCount is %d,AVector is %d\n",io.DebugInfo.DebugTimeStampe, AVectorCount,io.ScaleA.bits)
                 }
-            }.elsewhen(io.ScaleA.valid && !io.ScaleA.ready && !io.ComputeGo && MatrixRegData.valid){
+            }.elsewhen(io.ScaleA.valid && !io.ScaleA.ready && MatrixRegData.valid){
                 // Hold matrix-register data when it cannot be consumed.
                 // Capture data only when the SRAM response is valid.
                 MatrixRegDataHoldReg := MatrixRegData.bits
                 MatrixRegDataHoldValid := true.B
-            }.elsewhen(io.ScaleA.valid && !io.ScaleA.ready && !io.ComputeGo && MatrixRegDataHoldValid)
+            }.elsewhen(io.ScaleA.valid && !io.ScaleA.ready && MatrixRegDataHoldValid)
             {
                 // Keep the held operand while computation remains stalled.
                 MatrixRegDataHoldReg := MatrixRegDataHoldReg
