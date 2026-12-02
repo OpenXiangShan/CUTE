@@ -167,7 +167,7 @@ class TrLoader0Legacy(emitDifftest: Boolean = true)(implicit p: Parameters) exte
     val CurrentLoaded_BlockTensor_K_Iter = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val Request_M_Iter_Time = RegInit(0.U(log2Ceil(math.max(Matrix_MN, TrMatrixRegEntryByteSize)).W))
 
-    val SoureceIdSearchTable = RegInit(VecInit(Seq.fill(SoureceMaxNum)(0.U((new TrLoader0SourceId).getWidth.W))))
+    val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new TrLoader0SourceId).getWidth.W)))
     val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*ReduceGroupSize*ReduceWidthByte)).W))
 
     val MReg_Fill_Table = Reg(Vec(TrLoader0ReadFromMemoryFIFODepth, UInt(outsideDataWidth.W)))
@@ -627,7 +627,7 @@ class TrLoader1Legacy(implicit p: Parameters) extends CuteModule{
     // Source IDs index this register table.
 
     // val SoureceIdSearchTable = VecInit(Seq.fill(SoureceMaxNum){RegInit(new TrLoader1SourceId)})
-    val SoureceIdSearchTable = RegInit(VecInit(Seq.fill(SoureceMaxNum)(0.U((new TrLoader1SourceId).getWidth.W))))
+    val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new TrLoader1SourceId).getWidth.W)))
     val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*ReduceGroupSize*ReduceWidthByte)).W))
 
     val MReg_Fill_Table = Reg(Vec(TrLoader1ReadFromMemoryFIFODepth, UInt(outsideDataWidth.W)))

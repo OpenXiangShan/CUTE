@@ -267,7 +267,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     // This is a register table indexed by source ID.
 
     // val SoureceIdSearchTable = VecInit(Seq.fill(SoureceMaxNum){RegInit(new AccLoadSourceId)})
-    val SoureceIdSearchTable = RegInit(VecInit(Seq.fill(SoureceMaxNum)(0.U((new AccLoadSourceId).getWidth.W))))
+    val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new AccLoadSourceId).getWidth.W)))
 
     val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))
 
