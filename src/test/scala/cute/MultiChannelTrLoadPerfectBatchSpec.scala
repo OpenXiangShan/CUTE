@@ -21,8 +21,8 @@ class ABLocalMmuPriorityHarness(implicit p: Parameters) extends CuteModule {
     val bRequestSourceId = Output(Vec(8, UInt(64.W)))
   })
 
-  private val trLoader0 = Module(new TrLineLoader(0, legacy = false))
-  private val trLoader1 = Module(new TrLineLoader(1, legacy = false))
+  private val trLoader0 = Module(TrLoaderBackend(0, legacy = false))
+  private val trLoader1 = Module(TrLoaderBackend(1, legacy = false))
   private val localMmu = Module(new LocalMMU)
 
   trLoader0.io.ConfigInfo <> io.aConfig

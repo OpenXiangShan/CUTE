@@ -110,7 +110,7 @@ class AddressBankRequestRouterSpec extends AnyFlatSpec with ChiselScalatestTeste
     implicit val p: Parameters = parameters.alterPartial {
       case CuteParamsKey => parameters(CuteParamsKey).copy(Tensor_K = 128)
     }
-    test(new TrLineLoader(0, legacy = false)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+    test(TrLoaderBackend(0, legacy = false)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
       val base = BigInt(0x2000)
       val stride = BigInt(128)
       dut.io.ConfigInfo.Tensor.baseVaddr.poke(base.U)

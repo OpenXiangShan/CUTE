@@ -94,19 +94,20 @@ private[cute] class TrLineRoute(layout: TrXorLayout, position: TrLinePosition, c
 
     // Expand only at the destination. A single writer may leave unmasked
     // data unspecified; parallel writers must zero unowned positions before OR.
-    def scatter(line: UInt, unitBits: Int, gate: Boolean = true): Vec[UInt] = {
+    def scatter(line: UInt, unitBits: Int, gate: Boolean = true, responseLane: Option[Int] = None): Vec[UInt] = {
         val chunks = TrXorExchange(line.asTypeOf(Vec(16, UInt((8 * unitBits).W))).toSeq, code)
         def place(hit: Bool, value: UInt): UInt = if (gate) Mux(hit, value, 0.U) else value
         VecInit((0 until layout.banks).map { bank =>
             val horizontal = Cat((0 until 8).reverse.map(r =>
-                place(position.row(2, 0) === r.U, chunks(bank % 16))))
+                place(responseLane.fold(position.row(2, 0) === r.U)(i => (i == r).B), chunks(bank % 16))))
             oriented(horizontal) {
                 TrElementWidth.select(position.sew) { e =>
                     val n = e / 4
                     val first = (reversed(bank) % (16 / n)) * n
                     val elems = Cat(chunks.slice(first, first + n).reverse).asTypeOf(Vec(8, UInt((n * unitBits).W)))
                     Cat((0 until 8).reverse.flatMap(r => (0 until 8 by n).reverse.map(off =>
-                        place((position.column(2, 0) & (8 - n).U) === off.U, elems(r)))))
+                        place(responseLane.fold((position.column(2, 0) & (8 - n).U) === off.U)(
+                            i => ((i * n) % 8 == off).B), elems(r)))))
                 }
             }
         })
@@ -152,7 +153,8 @@ private[cute] class TrLineWrite(rows: Int, rowBytes: Int) extends Bundle {
   * its requested words; additional heads can share those words at disjoint
   * logical positions or access other banks.
   */
-private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, lanes: Int, canTranspose: Boolean = true) extends Module {
+private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, lanes: Int,
+    canTranspose: Boolean = true, bankedInputs: Boolean = false) extends Module {
     require(Set(1, 2, 4, 8)(lanes))
     private val layout = new TrXorLayout(rows, rowBytes, m, d)
     val io = IO(new Bundle {
@@ -163,8 +165,24 @@ private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, 
 
     private val routes = io.heads.map(h => new TrLineRoute(layout, h.bits.position, canTranspose))
     private val addresses = routes.map(route => (0 until layout.banks).map(route.address))
-    private val data = routes.zip(io.heads).map { case (route, h) => route.scatter(h.bits.data, 4, gate = lanes > 1) }
-    private val masks = routes.zip(io.heads).map { case (route, h) => route.scatter(h.bits.mask, 1) }
+    // A numeric eight-queue bridge returns each memory row on row modulo eight.
+    require(!bankedInputs || lanes == 8)
+    if (bankedInputs) {
+        for ((head, i) <- io.heads.zipWithIndex) {
+            val pos = head.bits.position
+            val columnLane = TrElementWidth.select(pos.sew)(e => (pos.column >> log2Ceil(e / 4))(2, 0))
+            when (head.valid) {
+                assert(Mux(pos.transpose, columnLane, pos.row(2, 0)) === i.U,
+                    "TR load response must arrive on its memory row's queue")
+            }
+        }
+    }
+    private def scatterHeads(unitBits: Int, gate: Boolean)(line: TrLineWrite => UInt): Seq[Vec[UInt]] =
+        routes.zipWithIndex.map { case (route, i) =>
+            route.scatter(line(io.heads(i).bits), unitBits, gate, Option.when(bankedInputs)(i))
+        }
+    private val data = scatterHeads(4, gate = lanes > 1)(_.data)
+    private val masks = scatterHeads(1, gate = true)(_.mask)
 
     private val selected = if (lanes == 1) Seq(io.heads.head.valid) else {
         val rr = Module(new RRArbiter(Bool(), lanes))
@@ -184,10 +202,14 @@ private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, 
             // disjoint logical nibbles, even when they use the same SRAM word.
             val differentFormat = a.transpose =/= b.transpose || (a.transpose && a.sew =/= b.sew)
             val sameLine = a.row === b.row && a.column === b.column
-            val differentWords = addresses(i).zip(addresses(j)).map { case (u, v) =>
+            val differentWords = if (bankedInputs && !canTranspose && layout.banks == 16) {
+                // Each ordinary line touches every bank at the same word address.
+                layout.address(a.row, a.column) =/= layout.address(b.row, b.column)
+            } else addresses(i).zip(addresses(j)).map { case (u, v) =>
                 u.valid && v.valid && u.bits =/= v.bits
             }.reduce(_ || _)
-            (i, j) -> (differentFormat || sameLine || differentWords)
+            (i, j) -> (if (bankedInputs && !canTranspose) differentWords
+                else differentFormat || sameLine || differentWords)
         }).toMap
 
         (0 until lanes).foldLeft(Vector.empty[Bool]) { (chosen, i) =>
@@ -252,9 +274,31 @@ private[cute] class TrLineReadRouter(rows: Int, rowBytes: Int, m: Int, d: Int, l
             }
         }
     }
-    for ((lane, pos) <- results.io.enq.bits.zip(positions)) {
-        lane.valid := pos.valid
-        lane.bits := new TrLineRoute(layout, pos.bits).gather(io.words)
+    if (lanes == 8 && layout.banks == 16) {
+        // A TS group has one beat and eight consecutive, aligned memory rows.
+        // Undo the group origin XOR once. Every format below is then fixed wiring.
+        val first = positions.head.bits
+        val words = TrXorExchange(io.words.toSeq, layout.bank(first.row, first.column))
+        val slices = words.map(_.asTypeOf(Vec(64, UInt(4.W))))
+        for ((lane, i) <- results.io.enq.bits.zipWithIndex) {
+            lane.valid := positions(i).valid
+            val horizontal = Cat((0 until 16).reverse.map(b => words(b)(32 * i + 31, 32 * i)))
+            val vertical = TrElementWidth.select(first.sew) { e =>
+                val n = e / 4
+                Cat((0 until 128).reverse.map { k =>
+                    val row = k / n
+                    val col = i * n + k % n
+                    val bank = (Integer.reverse(row / 8) >>> 28) ^ (col / 8)
+                    slices(bank)((row % 8) * 8 + col % 8)
+                })
+            }
+            lane.bits := Mux(first.transpose, vertical, horizontal)
+        }
+    } else {
+        for ((lane, pos) <- results.io.enq.bits.zip(positions)) {
+            lane.valid := pos.valid
+            lane.bits := new TrLineRoute(layout, pos.bits).gather(io.words)
+        }
     }
 }
 

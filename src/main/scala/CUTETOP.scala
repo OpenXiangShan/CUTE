@@ -89,6 +89,11 @@ class AccMemoryWrapper(contextName: String = "accMemory")(implicit p: Parameters
     }
 }
 
+private[cute] object TrLoaderBackend {
+    def apply(unit: Int, legacy: Boolean)(implicit p: Parameters): TrLineLoader =
+        if (legacy) new TrLoaderLegacy(unit) else new MultiChannelTrLoader(unit)
+}
+
 class TrStorer0Wrapper(contextName: String = "trStorer0")(implicit p: Parameters) extends CuteModule {
     private val nameContext = VerilogNameHelper.sanitize(contextName)
     override def desiredName: String = s"${nameContext}Wrapper_${if (TrStorer0UseLegacyLoader) "Legacy" else "Multi"}"
@@ -377,9 +382,9 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     val TrMatrixRegs = Seq.tabulate(TrMatrixRegCount)(i => Module(new TrXorArray).suggestName(s"trReg_$i")).toVector
     val ADC = Module(new ADataController)
-    val trLoader0 = Module(new TrLineLoader(0, TrLoader0UseLegacyLoader)(outer.trLoader0Parameters)).suggestName(s"${trLoader0BridgeContext}_wrapper")
+    val trLoader0 = Module(TrLoaderBackend(0, TrLoader0UseLegacyLoader)(outer.trLoader0Parameters)).suggestName(s"${trLoader0BridgeContext}_wrapper")
     val BDC = Module(new BDataController)
-    val trLoader1 = Module(new TrLineLoader(1, TrLoader1UseLegacyLoader)(outer.trLoader1Parameters)).suggestName(s"${trLoader1BridgeContext}_wrapper")
+    val trLoader1 = Module(TrLoaderBackend(1, TrLoader1UseLegacyLoader)(outer.trLoader1Parameters)).suggestName(s"${trLoader1BridgeContext}_wrapper")
     val trStorer0 = Module(new TrStorer0Wrapper("trStorer0")).suggestName("trStorer0_wrapper")
 
     val AccMatrixRegs = Seq.tabulate(AccMatrixRegCount)(i => Module(new AccMatrixReg(i))).toVector
@@ -735,7 +740,9 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     // Each FU has one permutation network, shared across its four possible TRs.
     val trLoaders = Seq(trLoader0, trLoader1)
     val writeRouters = trLoaders.zipWithIndex.map { case (loader, unit) =>
-        val w = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, loader.io.lines.length, canTranspose = unit == 0))
+        val lanes = loader.io.lines.length
+        val w = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, lanes,
+            canTranspose = unit == 0, bankedInputs = lanes == 8))
         w.io.heads <> loader.io.lines
         w.io.enable := true.B
         w

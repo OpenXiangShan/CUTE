@@ -33,7 +33,7 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
   } {
     it should s"preserve $label data identities for $mode enabled=$enabled $bridgeConfig multiplier=$multiplier K=$beats under stalls" in {
       implicit val p: Parameters = params(mode, enabled, bridgeConfig, multiplier)
-      test(new TrLineLoader(if (label == "trLoader0") 0 else 1, legacy = false)) { dut =>
+      test(TrLoaderBackend(if (label == "trLoader0") 0 else 1, legacy = false)) { dut =>
         for (epoch <- 0 until 2) {
           // Multiplier 3 falls back with three groups, then resumes permutation
           // with two groups on the next task. Both tasks have a partial group.

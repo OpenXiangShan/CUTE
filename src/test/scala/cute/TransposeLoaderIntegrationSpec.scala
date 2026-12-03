@@ -25,8 +25,8 @@ class TransposeLoaderIntegrationHarness(implicit p: Parameters) extends CuteModu
     val completed = Output(Vec(2, Bool()))
   })
   val tc = Module(new TaskController)
-  val a = Module(new TrLineLoader(0, TrLoader0UseLegacyLoader))
-  val b = Module(new TrLineLoader(1, TrLoader1UseLegacyLoader))
+  val a = Module(TrLoaderBackend(0, TrLoader0UseLegacyLoader))
+  val b = Module(TrLoaderBackend(1, TrLoader1UseLegacyLoader))
   for (store <- Seq(tc.io.trStorer0)) {
     store.command.ready := false.B
     store.done.valid := false.B
@@ -675,7 +675,7 @@ class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
         case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
           Tensor_MN = 128, Tensor_K = 128, EnableDifftest = false, Debug = CuteDebugParams.NoDebug)
       })
-      test(new TrLineStorer(lanes, legacy)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+      test(if (legacy) new TrStorerLegacy else new MultiChannelTrStorer(lanes, "test")).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         val io = dut.io
         io.command.valid.poke(false.B)
         io.done.ready.poke(false.B)

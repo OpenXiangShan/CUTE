@@ -206,78 +206,80 @@ class TrLineRouteSpec extends AnyFlatSpec with ChiselScalatestTester {
 }
 
 class TrLineWriteRouterSpec extends AnyFlatSpec with ChiselScalatestTester {
-  it should "commit eight regular lines every cycle and fairly serialize conflicts" in {
-    test(new TrLineWriteRouter(128, 128, 8, 32, 8)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-      val random = new scala.util.Random(0x2549)
-      val fullMask = (BigInt(1) << 128) - 1
-      def drive(lane: Int, row: Int, col: Int, sew: Int, trans: Boolean, data: BigInt, mask: BigInt): Unit = {
-        val in = dut.io.heads(lane)
-        in.valid.poke(true.B)
-        in.bits.position.row.poke(row.U)
-        in.bits.position.column.poke(col.U)
-        in.bits.position.transpose.poke(trans.B)
-        in.bits.position.sew.poke(sew.U)
-        in.bits.data.poke(data.U)
-        in.bits.mask.poke(mask.U)
-      }
-      dut.io.enable.poke(false.B)
-      dut.io.heads.foreach(_.valid.poke(false.B))
-      dut.reset.poke(true.B)
-      dut.clock.step()
-      dut.reset.poke(false.B)
-      dut.io.enable.poke(true.B)
-      for ((n, sew) <- Seq(1 -> 7, 2 -> 0, 4 -> 1, 8 -> 2); trans <- Seq(false, true); cycle <- 0 until 12) {
-        val addr = Array.fill(16)(-1)
-        val bits = Array.fill(16)(BigInt(0))
-        val masks = Array.fill(16)(BigInt(0))
-        for (lane <- 0 until 8) {
-          val row = if (trans) (cycle % n) * (128 / n) else (cycle * 8 + lane) % 128
-          val col = if (trans) ((cycle * 8 + lane) * n) % 256 else cycle % 2 * 128
-          val data = BigInt(512, random)
-          val mask = if (cycle % 3 == 0) BigInt(128, random) else fullMask
-          drive(lane, row, col, sew, trans, data, mask)
-          for (i <- 0 until 128) {
-            val y = if (trans) row + i / n else row
-            val x = if (trans) col + i % n else col + i
-            val bank = (Integer.reverse(y / 8) >>> 28) ^ (x / 8 % 16)
-            val word = y / 8 * 2 + x / 128
-            val off = (y % 8) * 8 + x % 8
-            assert(addr(bank) < 0 || addr(bank) == word)
-            addr(bank) = word
-            if (mask.testBit(i)) {
-              masks(bank) = masks(bank).setBit(off)
-              bits(bank) |= ((data >> (4 * i)) & 15) << (4 * off)
+  for ((banked, transpose) <- Seq(false -> true, true -> true, true -> false)) {
+    it should s"commit compatible lines and serialize conflicts (banked=$banked, transpose=$transpose)" in {
+      test(new TrLineWriteRouter(128, 128, 8, 32, 8, transpose, banked)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+        val random = new scala.util.Random(0x2549)
+        val fullMask = (BigInt(1) << 128) - 1
+        def drive(lane: Int, row: Int, col: Int, sew: Int, trans: Boolean, data: BigInt, mask: BigInt): Unit = {
+          val in = dut.io.heads(lane)
+          in.valid.poke(true.B)
+          in.bits.position.row.poke(row.U)
+          in.bits.position.column.poke(col.U)
+          in.bits.position.transpose.poke(trans.B)
+          in.bits.position.sew.poke(sew.U)
+          in.bits.data.poke(data.U)
+          in.bits.mask.poke(mask.U)
+        }
+        dut.io.enable.poke(false.B)
+        dut.io.heads.foreach(_.valid.poke(false.B))
+        dut.reset.poke(true.B)
+        dut.clock.step()
+        dut.reset.poke(false.B)
+        dut.io.enable.poke(true.B)
+        for ((n, sew) <- Seq(1 -> 7, 2 -> 0, 4 -> 1, 8 -> 2); trans <- Seq(false, true) if !trans || transpose; cycle <- 0 until 12) {
+          val addr = Array.fill(16)(-1)
+          val bits = Array.fill(16)(BigInt(0))
+          val masks = Array.fill(16)(BigInt(0))
+          for (lane <- 0 until 8) {
+            val row = if (trans) (cycle % n) * (128 / n) else (cycle * 8 + lane) % 128
+            val col = if (trans) ((cycle * 8 + lane) * n) % 256 else cycle % 2 * 128
+            val data = BigInt(512, random)
+            val mask = if (cycle % 3 == 0) BigInt(128, random) else fullMask
+            drive(lane, row, col, sew, trans, data, mask)
+            for (i <- 0 until 128) {
+              val y = if (trans) row + i / n else row
+              val x = if (trans) col + i % n else col + i
+              val bank = (Integer.reverse(y / 8) >>> 28) ^ (x / 8 % 16)
+              val word = y / 8 * 2 + x / 128
+              val off = (y % 8) * 8 + x % 8
+              assert(addr(bank) < 0 || addr(bank) == word)
+              addr(bank) = word
+              if (mask.testBit(i)) {
+                masks(bank) = masks(bank).setBit(off)
+                bits(bank) |= ((data >> (4 * i)) & 15) << (4 * off)
+              }
             }
           }
-        }
-        dut.io.heads.foreach(_.ready.expect(true.B))
-        for ((w, b) <- dut.io.writes.zipWithIndex) {
-          w.valid.expect((addr(b) >= 0).B)
-          if (addr(b) >= 0) {
-            w.bits.address.expect(addr(b).U)
-            w.bits.mask.expect(masks(b).U)
-            val touched = (0 until 64).filter(masks(b).testBit).map(i => BigInt(15) << (4 * i)).sum
-            assert((w.bits.data.peek().litValue & touched) == bits(b))
+          dut.io.heads.foreach(_.ready.expect(true.B))
+          for ((w, b) <- dut.io.writes.zipWithIndex) {
+            w.valid.expect((addr(b) >= 0).B)
+            if (addr(b) >= 0) {
+              w.bits.address.expect(addr(b).U)
+              w.bits.mask.expect(masks(b).U)
+              val touched = (0 until 64).filter(masks(b).testBit).map(i => BigInt(15) << (4 * i)).sum
+              assert((w.bits.data.peek().litValue & touched) == bits(b))
+            }
           }
+          dut.clock.step()
         }
-        dut.clock.step()
+        for (lane <- 0 until 8) drive(lane, 8 * lane + lane, 0, 0, false, lane, fullMask)
+        dut.io.enable.poke(false.B)
+        dut.io.heads.foreach(_.ready.expect(false.B))
+        dut.io.writes.foreach(_.valid.expect(false.B))
+        dut.clock.step(3)
+        dut.io.enable.poke(true.B)
+        val served = (0 until 8).map { _ =>
+          val winners = dut.io.heads.indices.filter(i => dut.io.heads(i).ready.peek().litToBoolean)
+          assert(winners.size == 1)
+          dut.io.writes.foreach { w => w.valid.expect(true.B); w.bits.address.expect((2 * winners.head).U) }
+          dut.clock.step()
+          winners.head
+        }
+        assert(served.distinct.size == 8)
+        for ((port, i) <- dut.io.heads.zipWithIndex) port.valid.poke((i == 5).B)
+        dut.io.heads(5).ready.expect(true.B)
       }
-      for (lane <- 0 until 8) drive(lane, 8 * lane, 0, 0, false, lane, fullMask)
-      dut.io.enable.poke(false.B)
-      dut.io.heads.foreach(_.ready.expect(false.B))
-      dut.io.writes.foreach(_.valid.expect(false.B))
-      dut.clock.step(3)
-      dut.io.enable.poke(true.B)
-      val served = (0 until 8).map { _ =>
-        val winners = dut.io.heads.indices.filter(i => dut.io.heads(i).ready.peek().litToBoolean)
-        assert(winners.size == 1)
-        dut.io.writes.foreach { w => w.valid.expect(true.B); w.bits.address.expect((2 * winners.head).U) }
-        dut.clock.step()
-        winners.head
-      }
-      assert(served.distinct.size == 8)
-      for ((port, i) <- dut.io.heads.zipWithIndex) port.valid.poke((i == 5).B)
-      dut.io.heads(5).ready.expect(true.B)
     }
   }
 }

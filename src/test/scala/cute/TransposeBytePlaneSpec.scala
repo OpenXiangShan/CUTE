@@ -31,7 +31,7 @@ class TransposeBytePlaneSpec extends AnyFlatSpec with ChiselScalatestTester {
       val params = preset.alterPartial {
         case CuteParamsKey => preset(CuteParamsKey).copy(Tensor_K = 128)
       }
-      test(new TrLineLoader(unit, mode == "L")(params))
+      test(TrLoaderBackend(unit, mode == "L")(params))
         .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
           val cfg = dut.io.ConfigInfo
           val mmu = dut.io.LocalMMUIO
