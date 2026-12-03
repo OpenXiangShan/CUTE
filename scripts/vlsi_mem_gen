@@ -5,6 +5,7 @@
 
 import sys
 import math
+from typing import Optional
 
 use_latches = 0
 
@@ -58,20 +59,12 @@ class VerilogModuleGenerator(object):
   def add_combinational(self, line):
     self.combinational.append(line)
 
-  def generate(self, blackbox):
-    body = "\
-  %s\n\
-  %s\n\
-  %s\n" % ('\n  '.join(self.decl), '\n  '.join(self.sequential), '\n  '.join(self.combinational))
-
-    s = "\nmodule %s(\n\
-  %s\n\
-);\n\
-\n\
-%s\
-\n\
-endmodule" % (self.name, ',\n  '.join(self.port_spec), body if not blackbox else blackbox)
-    return s
+  def generate(self, *, body: Optional[str] = None):
+    if body is None:
+      sections = (self.decl, self.sequential, self.combinational)
+      body = "".join("  " + "\n  ".join(lines) + "\n" for lines in sections)
+    ports = ",\n  ".join(self.port_spec)
+    return f"\nmodule {self.name}(\n  {ports}\n);\n\n{body}\nendmodule"
 
 
 class Reshaper(object):
@@ -222,7 +215,7 @@ class SRAM(object):
     self.mem = mem
     self.ports_conf = (readports, writeports, latchports, rwports, maskedports)
 
-  def generate(self, blackbox):
+  def generate(self, blackbox: bool):
     (name, width, depth, mask_gran, mask_seg, ports, read_mcp2) = self.conf
     addr_width = max(math.ceil(math.log(depth)/math.log(2)),1)
     mem, (readports, writeports, latchports, rwports, maskedports) = self.mem, self.ports_conf
@@ -339,7 +332,7 @@ class SRAM(object):
             mem.add_sequential("      ram[%saddr][i*%d +: %d] <= %swdata[i*%d +: %d];" %(prefix, mask_gran, mask_gran, prefix, mask_gran, mask_gran))
           mem.add_sequential("    end")
       mem.add_sequential("  end")
-    return mem.generate(blackbox)
+    return mem.generate(body="" if blackbox else None)
 
 
 class SRAM_TSMC28(SRAM):
@@ -401,16 +394,16 @@ class SRAM_TSMC28(SRAM):
     #     blackbox = gen_tsmc_ram_1pnw('TS5N28HPCPLVTA64X144M2F', width, addr_width)
     # else:
     #   blackbox = "// unknown tsmc lib type\n"
-    return mem.generate(blackbox)
+    return mem.generate(body=blackbox)
 
-  def generate(self, blackbox, itself_only=False):
+  def generate(self, blackbox: bool, itself_only=False):
     if itself_only:
       # generate splits or reshapes
       if self.sub_srams:
-        return self.mem.generate("")
+        return self.mem.generate()
       # use empty blackbox
       elif blackbox:
-        return super().generate(" ")
+        return super().generate(blackbox=True)
       # insert tsmc libs
       else:
         return self.__get_tsmc_lib()

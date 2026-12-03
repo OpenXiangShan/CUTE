@@ -140,36 +140,11 @@ object cuteFpe extends SbtModule with HasChisel {
   )
 }
 
-object CUTEBase extends SbtModule with HasChisel {
-
-  override def millSourcePath = millOuterCtx.millSourcePath
-
-  override def sources = T.sources {
-    Seq(PathRef(millSourcePath / "src" / "main" / "scala" / "CUTEParameters.scala"))
-  }
-
-  override def moduleDeps = super.moduleDeps ++ Seq(
-    rocketchip,
-    cuteFpe
-  )
-}
-
 object CUTE extends SbtModule with HasChisel with $file.common.CUTEModule {
 
   override def millSourcePath = millOuterCtx.millSourcePath
 
-  override def sources = T.sources {
-    val sourceRoot = millSourcePath / "src" / "main" / "scala"
-    os.walk(sourceRoot)
-      .filter(p => os.isFile(p) && p.ext == "scala")
-      .filter(p => p.last != "CUTEParameters.scala")
-      .map(PathRef(_))
-  }
-
-  override def moduleDeps = super.moduleDeps ++ Seq(
-    CUTEBase,
-    cuteFpe
-  )
+  override def moduleDeps = super.moduleDeps ++ Seq(cuteFpe)
 
   def rocketModule: ScalaModule = rocketchip
 

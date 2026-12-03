@@ -1,0 +1,77 @@
+name: CUTE EDA
+run-name: CUTE EDA (${{ inputs.analysis }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      analysis:
+        description: Timing and area or power
+        required: true
+        type: choice
+        default: timing
+        options:
+          - timing
+          - power
+      revision:
+        description: Full CUTE commit SHA on master (leave blank to evaluate the dispatch commit)
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    if: >-
+      github.repository == 'OpenXiangShan/CUTE' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, linux, x64, cute-eda]
+    timeout-minutes: ${{ inputs.analysis == 'power' && 2520 || 1620 }}
+    steps:
+      - name: Check out the dispatch revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run the EDA evaluation
+        shell: bash
+        env:
+          ANALYSIS: ${{ inputs.analysis }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          umask 077
+          eda_root=/nfs/home/cirunner/cute-eda
+          profile="$eda_root/profile"
+          state="$eda_root/state"
+          revision="${REVISION:-$GITHUB_SHA}"
+          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]] ||
+              ! git merge-base --is-ancestor "$revision^{commit}" refs/remotes/origin/master 2>/dev/null; then
+            echo "::error::Use a full commit SHA reachable from CUTE master."
+            exit 1
+          fi
+          case "$ANALYSIS" in
+            timing|power) ;;
+            *) echo "::error::Unknown EDA analysis."; exit 1 ;;
+          esac
+          run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$state/runs"
+          run_dir="$state/runs/$run_id"
+          mkdir "$run_dir"
+          scratch=$(mktemp -d "$state/worktree.XXXXXX")
+          checkout="$scratch/CUTE"
+          cleanup() {
+            if [[ -e "$checkout/.git" ]]; then
+              git worktree remove --force "$checkout"
+            fi
+            rmdir "$scratch"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$checkout" "$revision"
+
+          if ! python3 scripts/eda/run.py "$ANALYSIS" "$checkout" "$profile" \
+              "$state/netlists" "$run_dir/results" --github-summary "$GITHUB_STEP_SUMMARY" \
+              >"$run_dir/driver.log" 2>&1; then
+            echo "::error::EDA evaluation failed. See runs/$run_id/driver.log in the runner state directory."
+            exit 1
+          fi
