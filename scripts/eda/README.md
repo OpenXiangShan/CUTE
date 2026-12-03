@@ -18,8 +18,10 @@ which workflows can use it.
 
 Install Git, Make, Python 3, Mill, firtool and the Java version used by the
 CUTE build. Make the tools available to the runner account on PATH.
-For timing and area, configure `dc_shell`, its license environment and the
-standard-cell library. For power, also configure VCS and `pt_shell`.
+The node033 workflow uses Design Compiler W-2024.09-SP1 from `/nfs/tools` and
+loads the Synopsys license setting from the cluster's shared module. It
+requires `/usr/bin/tclsh8.6` and access to the site license and standard-cell
+library. For power, also configure VCS and `pt_shell`.
 
 Use these directories on node033 with the runner running as `cirunner`.
 
