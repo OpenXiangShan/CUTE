@@ -13,9 +13,12 @@ object TransposeTestParams {
       case utility.PerfCounterOptionsKey => utility.PerfCounterOptions(
         enablePerfPrint = false, enablePerfDB = false,
         perfLevel = utility.XSPerfLevel.NORMAL, perfDBHartID = 0)
-      case CuteParamsKey => (if (banks == 8) CuteParams.CUTE_8Tops_128SCP else CuteParams.CUTE_2Tops).copy(
-        Debug = CuteDebugParams.NoDebug, EnableDifftest = diff,
-        LoaderBridgeChannelConfig = s"A${mode}B${mode}CLLCSL")
+      case CuteParamsKey => CuteParams(
+        profile = (if (banks == 8) CuteParams.CUTE_8Tops_128SCP else CuteParams.CUTE_2Tops).profile.copy(
+          Debug = CuteDebugParams.NoDebug
+        ).withChannels(s"A${mode}B${mode}CLLCSL"),
+        EnableDifftest = diff
+      )
     })
 }
 

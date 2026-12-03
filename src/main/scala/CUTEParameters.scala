@@ -1,6 +1,7 @@
 
 package cute
 
+import ResponseChannelHelper.{LegacyLoaderMode, LoaderBridgeChannelConfig, ParameterizedLoaderMode}
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config._
@@ -8,6 +9,7 @@ import freechips.rocketchip.subsystem._
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.prci._
 import freechips.rocketchip.tile._
+import freechips.rocketchip.util.AsyncQueueParams
 
 /**
   * CUTEBase cannot depend on XSAICache, but its loader configuration needs
@@ -47,7 +49,11 @@ object WrapDec
 }
 
 object ResponseChannelHelper {
-  sealed trait LoaderMode {
+  sealed trait TrStoreSelection
+  // In the original A/B/CL/CS syntax, omitted AS inherits A's numeric request count.
+  private[cute] case object InheritTrLoader0Width extends TrStoreSelection
+
+  sealed trait LoaderMode extends TrStoreSelection {
     def isLegacy: Boolean
     def responseChannelCount: Int
     def renderToken: String
@@ -74,9 +80,13 @@ object ResponseChannelHelper {
     trLoader1: LoaderMode,
     accLoader0: LoaderMode,
     accStorer0: LoaderMode,
-    trStorer0: LoaderMode = LegacyLoaderMode
+    trStore: TrStoreSelection = LegacyLoaderMode
   ) {
     // Numeric TS0 limits requests only; legacy TS0 also serializes ACK delivery.
+    def trStorer0: LoaderMode = trStore match {
+      case mode: LoaderMode => mode
+      case InheritTrLoader0Width => ParameterizedLoaderMode(trLoader0.responseChannelCount)
+    }
     def trStoreRequestChannelCount: Int = trStorer0.responseChannelCount
     def render: String = s"TL0${trLoader0.renderToken}TL1${trLoader1.renderToken}" +
       s"AL0${accLoader0.renderToken}TS0${trStorer0.renderToken}AS0${accStorer0.renderToken}"
@@ -114,15 +124,20 @@ object ResponseChannelHelper {
   }
 
   def parseLoaderBridgeChannelConfig(config: String): LoaderBridgeChannelConfig = {
+    val selection = parseChannelSelection(config)
+    selection.copy(trStore = selection.trStorer0)
+  }
+
+  private[cute] def parseChannelSelection(config: String): LoaderBridgeChannelConfig = {
     config.trim.toUpperCase match {
       case LoaderBridgeChannelConfigPattern(tl0, tl1, al0, ts0, as0) =>
         LoaderBridgeChannelConfig(parseLoaderMode(tl0), parseLoaderMode(tl1),
           parseLoaderMode(al0), parseLoaderMode(as0), parseLoaderMode(ts0))
       case LegacyLoaderBridgeChannelConfigPattern(a, b, cl, cs, as) =>
         // Preserve old omitted-AS behavior: AL means numeric TS01, not TS0L.
-        val storeWidth = Option(as).map(_.toInt).getOrElse(parseLoaderMode(a).responseChannelCount)
+        val store = Option(as).map(parseLoaderMode).getOrElse(InheritTrLoader0Width)
         LoaderBridgeChannelConfig(parseLoaderMode(a), parseLoaderMode(b),
-          parseLoaderMode(cl), parseLoaderMode(cs), ParameterizedLoaderMode(storeWidth))
+          parseLoaderMode(cl), parseLoaderMode(cs), store)
       case _ =>
         require(requirement = false,
           s"invalid LoaderBridgeChannelConfig '$config', expected TL0LTL1LAL0LTS0LAS0L, " +
@@ -177,10 +192,15 @@ class WithCuteParams(cuteParams: CuteParams) extends Config((site, here, up) => 
 
 case object MteComputeType extends Field[UInt] with FpeWireCodes
 
+object CuteIsa {
+  val Fp8Bf16 = MatrixIsaParams(enableFp8Fp32 = true, enableBf16Fp32 = true)
+  val Int8Fp8Bf16 = Fp8Bf16.copy(enableInt8Int32 = true)
+}
+
+// Standalone components may select individual FPE operations.
 case class MatrixIsaParams(
     enableInt4Int32: Boolean = false,
     enableInt8Int32: Boolean = false,
-    enableInt84Int32: Boolean = false,
     enableFp8Fp32: Boolean = false,
     enableFp8Fp16: Boolean = false,
     enableFp8Bf16: Boolean = false,
@@ -188,14 +208,11 @@ case class MatrixIsaParams(
     enableBf16Fp32: Boolean = false,
     enableFp16Fp32: Boolean = false,
     enableTf32Fp32: Boolean = false,
-    enableFp32Fp32: Boolean = false,
     enableMxfp4Fp32: Boolean = false,
     enableMxfp8Fp32: Boolean = false,
     enableNvfp4Fp32: Boolean = false,
     fpeOps: Option[Set[FpeOp.Value]] = None,
 ) {
-    assert(enableInt84Int32 == false, "enableInt84Int32 is not supported now")
-    assert(enableFp32Fp32 == false, "enableFp32Fp32 is not supported now")
 
     // Legacy ISA group flags supply the default selection. An explicit set is authoritative.
     lazy val fpeConfig: CuteFpeConfig = {
@@ -209,20 +226,128 @@ case class MatrixIsaParams(
     }
 
     def enableMatrix: Boolean = enable32BitDst || enable16BitDst
-    def enable4BitSrc: Boolean = fpeConfig.hasAny(FpeOp.Int4 ++ FpeOp.Block4)
-    def enable8BitSrc: Boolean = fpeConfig.hasAny(FpeOp.Int8 ++ FpeOp.Fp8 ++ FpeOp.MxFp8 ++ FpeOp.MxFp6) ||
-        enableInt84Int32 || enableFp8Fp16 || enableFp8Bf16
-    def enable16BitSrc: Boolean = enableFp16Fp16 ||
-        fpeConfig.hasAny(Set(FpeOp.F16F16F32, FpeOp.BF16BF16F32))
-    def enable32BitSrc: Boolean = enableFp32Fp32 || fpeConfig.enableTf32Fp32
-    def enable64BitSrc: Boolean = false
-    def enable4BitDst: Boolean = false
-    def enable8BitDst: Boolean = false
     def enable16BitDst: Boolean = enableFp8Fp16 || enableFp8Bf16 || enableFp16Fp16
-    def enable32BitDst: Boolean = fpeConfig.enabledOps.nonEmpty || enableFp32Fp32 || enableInt84Int32
-    def enable64BitDst: Boolean = false
+    def enable32BitDst: Boolean = fpeConfig.enabledOps.nonEmpty
     def enableScalingFactor: Boolean = fpeConfig.enableScalingFactor
-    def enableFp4withsf: Boolean = fpeConfig.enableFp4withsf
+}
+
+final case class CutePerfAsyncParams(sync: Int = 3, safe: Boolean = true) {
+  val queueParams = AsyncQueueParams.singleton(sync = sync, safe = safe)
+}
+
+final case class CuteCDCParams(
+  enable: Boolean = false,
+  command: AsyncQueueParams = AsyncQueueParams(depth = 4),
+  completion: AsyncQueueParams = AsyncQueueParams(depth = 4),
+  matrixData: AsyncQueueParams = AsyncQueueParams(depth = 2),
+  tileLink: AsyncQueueParams = AsyncQueueParams(depth = 8),
+  perfSnapshot: CutePerfAsyncParams = CutePerfAsyncParams()
+)
+
+final case class CutePrefetch(inflightEntries: Int = 32, matrixOnly: Boolean = false) {
+  require(inflightEntries > 0, "matrix prefetch queue must have at least one entry")
+}
+
+case object CuteProfileKey extends Field[CuteProfile]
+
+/** Matrix product inputs. Geometry is in rows and bytes. Standalone CUTE uses
+  * the constructor defaults; integrated products select one of the named profiles.
+  */
+final case class CuteProfile(
+  Tensor_MN: Int = 128,
+  Tensor_K: Int = 64,
+  Matrix_MN: Int = 4,
+  ReduceWidthByte: Int = 64,
+  isa: MatrixIsaParams = MatrixIsaParams(),
+  cdc: CuteCDCParams = CuteCDCParams(),
+  prefetch: Option[CutePrefetch] = None,
+  MsyncRegs: Int = 32,
+  channels: LoaderBridgeChannelConfig = CuteProfile.LegacyChannels,
+  abBatchSchedule: ABBatchSchedule = ABBatchSchedule.Rotate(1),
+  MMUAddrWidth: Int = 64,
+  LLCSourceMaxNum: Int = 64,
+  MemorysourceMaxNum: Int = 64,
+  TrLoader0ReadFromMemoryFIFODepth: Int = 4,
+  TrLoader1ReadFromMemoryFIFODepth: Int = 4,
+  AccLoader0ReadFromMemoryFIFODepth: Int = 4,
+  TaskCtrlIssueWindowDepth: Int = 8,
+  TrLoadResponseFifoDepth: Int = 2,
+  AccLoader0FillQueueDepth: Int = 2,
+  ResponseBridgeQueueDepth: Int = 8,
+  AccStorer0DirectAckCountMode: Boolean = true,
+  EnableOmegaInputQueue: Boolean = true,
+  Debug: CuteDebugParams = CuteDebugParams.NoDebug
+) {
+  require(Tensor_MN > 0 && Matrix_MN > 0 && isPow2(Tensor_MN) && isPow2(Matrix_MN) && Tensor_MN % Matrix_MN == 0,
+    s"Tensor_MN=$Tensor_MN must contain whole Matrix_MN=$Matrix_MN groups (positive powers of two)")
+  require(Tensor_K > 0 && isPow2(Tensor_K) && Set(32, 64)(ReduceWidthByte) && Tensor_K % ReduceWidthByte == 0,
+    s"Tensor_K=$Tensor_K must contain whole ReduceWidthByte=$ReduceWidthByte groups")
+  require(Seq(LLCSourceMaxNum, MemorysourceMaxNum, TrLoader0ReadFromMemoryFIFODepth,
+    TrLoader1ReadFromMemoryFIFODepth, AccLoader0ReadFromMemoryFIFODepth).forall(n => n > 0 && isPow2(n)),
+    "source table and loader FIFO depths must be positive powers of two")
+
+  require(!channels.trLoader0.isLegacy || TrLoader0ReadFromMemoryFIFODepth >= 2, "legacy TR loader 0 FIFO needs at least two entries")
+  require(!channels.trLoader1.isLegacy || TrLoader1ReadFromMemoryFIFODepth >= 2, "legacy TR loader 1 FIFO needs at least two entries")
+  require(!channels.accLoader0.isLegacy || AccLoader0ReadFromMemoryFIFODepth >= 2, "legacy ACC loader FIFO needs at least two entries")
+
+  def MatrixExtension: MatrixIsaParams = isa
+
+  require(Set(4, 8, 16)(TaskCtrlIssueWindowDepth), s"unsupported issue window depth: $TaskCtrlIssueWindowDepth")
+  require(Set(8, 16, 32)(MsyncRegs), s"unsupported synchronization register count: $MsyncRegs")
+  require(TrLoadResponseFifoDepth >= 1 && AccLoader0FillQueueDepth >= 1 && ResponseBridgeQueueDepth >= 1,
+    "response and fill queues must have at least one entry")
+  require(channels.accLoader0.isLegacy == channels.accStorer0.isLegacy,
+    s"ACC load and store must both use legacy or parameterized channels: ${channels.render}")
+
+  /** Accept both standalone configuration-string formats, including implicit TS0 in A/B/CL/CS. */
+  def withChannels(text: String): CuteProfile =
+    copy(channels = ResponseChannelHelper.parseChannelSelection(text))
+
+  require(channels.trStore == ResponseChannelHelper.InheritTrLoader0Width ||
+    channels.trStoreRequestChannelCount <= Matrix_MN,
+    s"TS0 request width ${channels.trStoreRequestChannelCount} exceeds TR banks $Matrix_MN")
+
+  /** Both architectural lengths are expressed in bits by the host core. */
+  def rowBits: Int = Math.multiplyExact(Tensor_K, 8)
+  def tensorBits: Int = Math.multiplyExact(Tensor_MN, rowBits)
+
+  /** Additional restrictions of the integrated command decoder and memory units. */
+  def validateForCore(): Unit = {
+    // The core encodes whole precision groups. AMU multiply commands select 32-bit results.
+    require(!isa.enable16BitDst && !isa.enableMxfp4Fp32 && !isa.enableMxfp8Fp32 && !isa.enableNvfp4Fp32,
+      "integrated MMA requires a core-encodable group with a 32-bit result")
+    require(isa.fpeOps.forall(_ == isa.copy(fpeOps = None).fpeConfig.enabledOps),
+      "integrated PE operations must equal the full groups accepted by the core")
+    require(Set(4, 8)(Matrix_MN), s"integrated TR store requires Matrix_MN=4/8, got $Matrix_MN")
+    val maxDimension = (1 << MatrixTileDim.width) - 1
+    require(Tensor_MN <= maxDimension, s"row count $Tensor_MN exceeds tile field maximum $maxDimension")
+    // Packed e4 register transfers use two elements per byte, independently of MMA support.
+    require(2L * Tensor_K <= maxDimension, s"packed e4 row length exceeds the 9-bit tile field: $Tensor_K bytes")
+    require((Tensor_MN / Matrix_MN) * (Tensor_K / ReduceWidthByte) > 2,
+      "transpose source tags need at least two TR bank address bits")
+    Seq("TL0" -> channels.trLoader0, "TL1" -> channels.trLoader1, "AL0" -> channels.accLoader0,
+      "TS0" -> channels.trStorer0, "AS0" -> channels.accStorer0).foreach { case (name, mode) =>
+      require(Matrix_MN % mode.responseChannelCount == 0,
+        s"$name width ${mode.responseChannelCount} must divide $Matrix_MN register banks")
+    }
+  }
+}
+
+object CuteProfile {
+  val LegacyChannels = LoaderBridgeChannelConfig(trLoader0 = LegacyLoaderMode, trLoader1 = LegacyLoaderMode,
+    accLoader0 = LegacyLoaderMode, trStore = LegacyLoaderMode, accStorer0 = LegacyLoaderMode)
+  val BeatBytes = 64
+  val BeatBits = BeatBytes * 8
+
+  val Default = CuteProfile(Matrix_MN = 8, ReduceWidthByte = 32, isa = CuteIsa.Int8Fp8Bf16)
+  val Minimal = Default.copy(Tensor_MN = 64, Matrix_MN = 4)
+  val Tiny = Minimal.copy(isa = CuteIsa.Fp8Bf16)
+  private val eight = ParameterizedLoaderMode(8)
+  val DefaultFullBandwidth = Default.copy(channels = LoaderBridgeChannelConfig(trLoader0 = eight, trLoader1 = eight,
+    accLoader0 = eight, trStore = eight, accStorer0 = eight))
+  val DefaultMediumBandwidth = Default.copy(channels = Default.channels.copy(accLoader0 = ParameterizedLoaderMode(2), accStorer0 = eight))
+  val DefaultPrefetch = Default.copy(prefetch = Some(CutePrefetch()))
+  val DefaultOnlyPrefetch = Default.copy(prefetch = Some(CutePrefetch(matrixOnly = true)))
 }
 
 trait CuteParamsKey{
@@ -237,145 +362,170 @@ object CuteParams {
     // baseParams:
     def baseParams = CuteParams()
 
-    // 256 bit outside memory bus,128 memory bus
+    // 256 bit external memory bus
     def TL256Params = baseParams.copy(
-        outsideDataWidth = 256,
-        MemoryDataWidth = 128
+        outsideDataWidth = 256
     )
 
     //default simple debug
     def simpleDebugParams = baseParams.copy(
-        Debug = CuteDebugParams.AccMemoryDebugEnable
+        profile = baseParams.profile.copy(
+            Debug = CuteDebugParams.AccMemoryDebugEnable
+        )
     )
 
     //dram&L2 performance test
     def dram_L2_8Tops_PerformanceTestParams = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 512,
-        Tensor_K = 64,
-        Matrix_MN = 8,
-        ReduceWidthByte = 32,
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 512,
+            Tensor_K = 64,
+            Matrix_MN = 8,
+            ReduceWidthByte = 32,
+        )
     )
 
     def CUTE_32Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 256,
-        Tensor_K = 64,
-        Matrix_MN = 16,
-        ReduceWidthByte = 32,
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 256,
+            Tensor_K = 64,
+            Matrix_MN = 16,
+            ReduceWidthByte = 32,
+        )
     )
 
     def CUTE_16Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 128,
-        Tensor_K = 64,
-        Matrix_MN = 8,
-        ReduceWidthByte = 64,
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 128,
+            Tensor_K = 64,
+            Matrix_MN = 8,
+            ReduceWidthByte = 64,
+        )
     )
 
     def CUTE_8Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 128,
-        Tensor_K = 64,
-        Matrix_MN = 8,
-        ReduceWidthByte = 32,
-        MatrixExtension = MatrixIsaParams(
-            enableInt8Int32 = true,
-            enableFp8Fp32 = true,
-            enableFp8Fp16 = true,
-            enableFp8Bf16 = true,
-            enableFp16Fp16 = true,
-            enableBf16Fp32 = true,
-        ),
-        // Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 128,
+            Tensor_K = 64,
+            Matrix_MN = 8,
+            ReduceWidthByte = 32,
+            isa = MatrixIsaParams(
+                enableInt8Int32 = true,
+                enableFp8Fp32 = true,
+                enableFp8Fp16 = true,
+                enableFp8Bf16 = true,
+                enableFp16Fp16 = true,
+                enableBf16Fp32 = true,
+            ),
+            // Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     def CUTE_4Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 256,
-        Tensor_K = 64,
-        Matrix_MN = 4,
-        ReduceWidthByte = 64,
-        MatrixExtension = MatrixIsaParams(
-            enableInt8Int32 = true,
-            enableFp8Fp32 = true,
-            enableFp8Fp16 = true,
-            enableFp8Bf16 = true,
-            enableFp16Fp16 = true,
-            enableBf16Fp32 = true,
-        ),
-        Debug = CuteDebugParams.AllDebugOn,
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 256,
+            Tensor_K = 64,
+            Matrix_MN = 4,
+            ReduceWidthByte = 64,
+            isa = MatrixIsaParams(
+                enableInt8Int32 = true,
+                enableFp8Fp32 = true,
+                enableFp8Fp16 = true,
+                enableFp8Bf16 = true,
+                enableFp16Fp16 = true,
+                enableBf16Fp32 = true,
+            ),
+            Debug = CuteDebugParams.AllDebugOn,
+        )
     )
 
     def CUTE_2Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 64,
-        Tensor_K = 64,
-        Matrix_MN = 4,
-        ReduceWidthByte = 32,
-        MatrixExtension = MatrixIsaParams(
-            enableInt8Int32 = true,
-            enableFp8Fp32 = true,
-            enableFp8Fp16 = true,
-            enableFp8Bf16 = true,
-            enableFp16Fp16 = true,
-            enableBf16Fp32 = true,
-        ),
-        // Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 64,
+            Tensor_K = 64,
+            Matrix_MN = 4,
+            ReduceWidthByte = 32,
+            isa = MatrixIsaParams(
+                enableInt8Int32 = true,
+                enableFp8Fp32 = true,
+                enableFp8Fp16 = true,
+                enableFp8Bf16 = true,
+                enableFp16Fp16 = true,
+                enableBf16Fp32 = true,
+            ),
+            // Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     def CUTE_1Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 64,
-        Tensor_K = 64,
-        Matrix_MN = 4,
-        ReduceWidthByte = 64,
-        // Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 64,
+            Tensor_K = 64,
+            Matrix_MN = 4,
+            ReduceWidthByte = 64,
+            // Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     def CUTE_05Tops = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 64,
-        Tensor_K = 64,
-        Matrix_MN = 4,
-        ReduceWidthByte = 32,
-        // Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 64,
+            Tensor_K = 64,
+            Matrix_MN = 4,
+            ReduceWidthByte = 32,
+            // Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     def CUTE_512SCP(params: CuteParams) = params.copy(
-        Tensor_MN = 512,
-        Tensor_K = 64,
+        profile = params.profile.copy(
+            Tensor_MN = 512,
+            Tensor_K = 64,
+        )
     )
 
     def CUTE_256SCP(params: CuteParams) = params.copy(
-        Tensor_MN = 256,
-        Tensor_K = 64,
+        profile = params.profile.copy(
+            Tensor_MN = 256,
+            Tensor_K = 64,
+        )
     )
 
     def CUTE_128SCP(params: CuteParams) = params.copy(
-        Tensor_MN = 128,
-        Tensor_K = 64,
+        profile = params.profile.copy(
+            Tensor_MN = 128,
+            Tensor_K = 64,
+        )
     )
 
     def CUTE_64SCP(params: CuteParams) = params.copy(
-        Tensor_MN = 64,
-        Tensor_K = 64,
+        profile = params.profile.copy(
+            Tensor_MN = 64,
+            Tensor_K = 64,
+        )
     )
 
     def CUTE_32Tops_512SCP  = CUTE_512SCP(CUTE_32Tops)
@@ -397,74 +547,83 @@ object CuteParams {
 
 
     def CUTE_4Tops_128SCP_debug   = CUTE_4Tops_128SCP.copy(
-        Debug = CuteDebugParams.AllDebugOn
+        profile = CUTE_4Tops_128SCP.profile.copy(
+            Debug = CuteDebugParams.AllDebugOn
+        )
     )
 
     def CUTE_2Tops_debug = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 64,
-        Tensor_K = 64,
-        Matrix_MN = 4,
-        ReduceWidthByte = 32,
-        MatrixExtension = MatrixIsaParams(
-            enableInt8Int32 = true,
-            enableFp8Fp32 = true,
-            enableFp8Fp16 = true,
-            enableFp8Bf16 = true,
-            enableFp16Fp16 = true,
-            enableBf16Fp32 = true,
-        ),
-        Debug = CuteDebugParams.AllDebugOn,
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 64,
+            Tensor_K = 64,
+            Matrix_MN = 4,
+            ReduceWidthByte = 32,
+            isa = MatrixIsaParams(
+                enableInt8Int32 = true,
+                enableFp8Fp32 = true,
+                enableFp8Fp16 = true,
+                enableFp8Bf16 = true,
+                enableFp16Fp16 = true,
+                enableBf16Fp32 = true,
+            ),
+            Debug = CuteDebugParams.AllDebugOn,
+        )
     )
 }
 
 object Cutev3Params {
 
     // baseParams:
-    def baseParams = CuteParams().copy(v3config = Cutev3extParams.baseparams)
+    def baseParams = CuteParams.baseParams
 
-    // 256 bit outside memory bus,128 memory bus
+    // 256 bit external memory bus
     def TL256Params = baseParams.copy(
-        outsideDataWidth = 256,
-        MemoryDataWidth = 128
+        outsideDataWidth = 256
     )
 
     //default simple debug
     def simpleDebugParams = baseParams.copy(
-        Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     //dram&L2 performance test
     def dram_L2_8Tops_PerformanceTestParams = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 512,
-        Tensor_K = 64,
-        Matrix_MN = 8,
-        ReduceWidthByte = 32,
-        Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 512,
+            Tensor_K = 64,
+            Matrix_MN = 8,
+            ReduceWidthByte = 32,
+            Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
     def CUTE_8Tops_128SCP = baseParams.copy(
         outsideDataWidth = 512,
-        LLCSourceMaxNum = 64,
-        MemorysourceMaxNum = 64,
-        Tensor_MN = 128,
-        Tensor_K = 64,
-        Matrix_MN = 8,
-        ReduceWidthByte = 32,
-        MatrixExtension = MatrixIsaParams(
-            enableInt8Int32 = true,
-            enableFp8Fp32 = true,
-            enableFp8Fp16 = true,
-            enableFp8Bf16 = true,
-            enableFp16Fp16 = true,
-            enableBf16Fp32 = true,
-        ),
-        // Debug = CuteDebugParams.TrLoader0DebugEnable
+        profile = baseParams.profile.copy(
+            LLCSourceMaxNum = 64,
+            MemorysourceMaxNum = 64,
+            Tensor_MN = 128,
+            Tensor_K = 64,
+            Matrix_MN = 8,
+            ReduceWidthByte = 32,
+            isa = MatrixIsaParams(
+                enableInt8Int32 = true,
+                enableFp8Fp32 = true,
+                enableFp8Fp16 = true,
+                enableFp8Bf16 = true,
+                enableFp16Fp16 = true,
+                enableBf16Fp32 = true,
+            ),
+            // Debug = CuteDebugParams.TrLoader0DebugEnable
+        )
     )
 
 
@@ -497,11 +656,8 @@ object CuteDebugParams {
     YJPTrLoader0DebugEnable = true,
     YJPTrLoader1DebugEnable = true,
     YJPAccMemoryDebugEnable = true,
-    YJPTASKDebugEnable = true,
-    YJPVECDebugEnable = true,
     YJPMACDebugEnable = true,
-    YJPPEDebugEnable = true,
-    YJPAfterOpsDebugEnable = true)
+  )
 }
 
 case class CuteDebugParams(
@@ -512,161 +668,48 @@ case class CuteDebugParams(
     val YJPTrLoader0DebugEnable :Boolean  = false,
     val YJPTrLoader1DebugEnable :Boolean  = false,
     val YJPAccMemoryDebugEnable :Boolean  = false,
-    val YJPTASKDebugEnable :Boolean = false,
-    val YJPVECDebugEnable :Boolean  = false,
     val YJPMACDebugEnable :Boolean  = false,
-    val YJPPEDebugEnable :Boolean   = false,
-    val YJPAfterOpsDebugEnable :Boolean   = false,
 )
 
-object CuteMMUParams {
-  // baseParams:
-  def baseParams = CuteMMUParams()
-}
-
-case class CuteMMUParams(
-    val vpnBits :Int = 12,
-    val ppnBits :Int = 12,
-    val pgIdxBits :Int = 12,
-    val vaddrBits :Int = 39,
-    val paddrBits :Int = 39,
-    val corePAddrBits :Int = 64,
-)
-
-
-object Cutev3extParams {
-    // NoV3ExtParams:
-    def NoextParams = Cutev3extParams(
-    TaskCtrl_AutoClear = false, //whether the task controller auto-clears completed instructions  
-    )
-
-    // V3 Base Ext
-    def baseparams = Cutev3extParams()
-
-}
-
-case class Cutev3extParams(
-    val TaskCtrl_AutoClear :Boolean = true, //whether the task controller auto-clears completed instructions
-)
-
-
-object CuteFPEParams {
-
-    def baseparams = CuteFPEParams()
-
-}
-
-case class CuteFPEParams(
-    // currently fixed
-    val MinGroupSize :Int = 16,
-    val MinDataTypeWidth : Int = 4,
-    val ScaleElementWidth : Int = 8,
-    //
-
-    val cmptreelayers :Int = 4,
-    val fp8cmptreelayers :Int = 4,
-    // currently fixed and shared with FP4; leave it unchanged
-    val FP4P0AddNum :Int = 2,
-)
-
+/** Resolved parameters for one instance. The five environment fields come from its host. */
 case class CuteParams(
-    val outsideDataWidth :Int = 512, //CUTE external memory bandwidth
-    val MemoryDataWidth :Int = 64,   //TODO: data width of the DRAM memory channel
-
-    val VectorWidth :Int = 256,      //vector pipeline width
-
-    val L2NBanks :Int = 4,
-
-    val ApplicationMaxTensorSize :Int = 65536, //maximum tensor shape a program can handle,
-
-    val MMUAddrWidth :Int = 64 , //CUTE MMU address width
-
-    val LLCSourceMaxNum :Int = 64, //maximum number of sources on the LLC bus -> this parameter is tightly coupled to LLC latency; to sustain full throughput, sourceMAXnum must exceed LLC latency
-    val MemorysourceMaxNum :Int = 64, //maximum number of sources on the memory bus -> this parameter is tightly coupled to memory latency; to sustain full throughput, sourceMAXnum must exceed memory latency
-
-
-    //tensor shape stored in MatrixReg
-    val Tensor_MN :Int = 128,   //M and N dimensions of the tensor to be stored here
-    val Tensor_K :Int = 64,    //K size of the tensor to be stored here (8-bit/element)
-
-    //MTE matrix-multiply unit shape
-    val Matrix_MN :Int = 4,     //Matrix_MN: M and N dimensions of the matrix multiply executed by TE
-    val ReduceWidthByte :Int = 64,   //ReduceWidthByte: data width used by ReducePE for inner products, in bytes
-    val ResultWidthByte :Int = 4,    //ResultWidthByte: result width of ReducePE, in bytes
-
-    val ResultFIFODepth :Int = 8,    //MAC FIFO depth
-
-    val TrLoader0ReadFromMemoryFIFODepth :Int = 4, //FIFO for buffering trLoader0 data to CCSP
-    val TrLoader1ReadFromMemoryFIFODepth :Int = 4, //FIFO for buffering trLoader1 data to CCSP
-    val AccStorer0ReadFromMatrixRegFIFODepth :Int = 4, //FIFO for buffering CCSP data to accMemory
-    val AccLoader0ReadFromMemoryFIFODepth :Int = 4, //FIFO for buffering accMemory data to CMReg
-
-    val VecTaskInstBufferDepth :Int = 32, //VecTask instruction buffer depth
-    val VecTaskInstBufferSize :Int = 8, //number of VecTask instruction buffers
-    val VecTaskDataBufferDepth :Int = 4, //VecTask buffer depth only needs to cover transfer latency from VecInterface to VPU
-
-    // TaskController issue window depth (compile-time only)
-    val TaskCtrlIssueWindowDepth :Int = 8,
-
-    // Number of synchronization registers implemented by the core.
-    val MsyncRegs :Int = 32,
-
-    val EnableDifftest: Boolean = false, //whether DiffTest is enabled
-    val DifftestAsyncClockName: Option[String] = None,
-
-    // Statically elaborate matrix-prefetch descriptors, control signals, and request tags.
-    val EnableMatrixPrefetch: Boolean = false,
-
-    val Debug : CuteDebugParams = CuteDebugParams.NoDebug, //debug parameters
-    val MMUParams: CuteMMUParams = CuteMMUParams.baseParams, //MMU parameters
-    
-    val v3config: Cutev3extParams = Cutev3extParams.NoextParams, //v3 extension parameters
-
-    val FPEparams: CuteFPEParams = CuteFPEParams.baseparams, //FPE parameters
-
-    val MatrixExtension: MatrixIsaParams = MatrixIsaParams(),
-
-    // User-facing loader response mode selector.
-    // L means legacy single-channel loader; 1/2/4/8 mean parameterized bridge width.
-    // Explicit physical-FU modes; the parser also accepts the old A/B/CL/CS[AS] grammar.
-    val LoaderBridgeChannelConfig: String = "TL0LTL1LAL0LTS0LAS0L",
-
-    // Physical-design-oriented queue depths for multi-channel loaders / bridge.
-    val TrLoadResponseFifoDepth: Int = 2,
-    val AccLoader0FillQueueDepth: Int = 2,
-    val ResponseBridgeQueueDepth: Int = 8,
-
-    // When enabled, CStore ack path bypasses the response bridge and only counts total acks.
-    val AccStorer0DirectAckCountMode: Boolean = true,
-
-    // Elastic safety buffer on every parameterized Omega input.
-    val EnableOmegaInputQueue: Boolean = true,
-
-    // Reserved for AB lookahead; the current normal-load path uses per-bank FIFOs.
-    val ABPerfectBatchWindowDepth: Int = 8,
-
-    // Reserved seed control; the current normal-load path does not invoke seed lookup.
-    val ABPerfectBatchSeedEnable: Boolean = true,
-
-    // Shared trLoader0/trLoader1 request-side C-tail mitigation; transpose and legacy paths stay natural.
-    val ABBatchScheduleEnable: Boolean = true,
-    val ABBatchScheduleMode: String = ABBatchSchedule.Rotate,
-    val ABBatchRotateOffset: Int = 1,
-    val ABBatchPermutationMul: Int = 17
+    profile: CuteProfile = CuteProfile(),
+    outsideDataWidth: Int = CuteProfile.BeatBits,
+    L2NBanks: Int = 4,
+    EnableDifftest: Boolean = false,
+    DifftestAsyncClockName: Option[String] = None,
+    EnableMatrixPrefetch: Boolean = false,
+    ResultWidthByte: Int = CuteFpeFormat.ResultWidth / 8
 ) {
-    val parsedLoaderBridgeChannelConfig = ResponseChannelHelper.parseLoaderBridgeChannelConfig(LoaderBridgeChannelConfig)
+    require(ResultWidthByte > 0 && isPow2(ResultWidthByte), "ACC element size must be a positive power of two bytes")
+
+    def MMUAddrWidth: Int = profile.MMUAddrWidth
+    def LLCSourceMaxNum: Int = profile.LLCSourceMaxNum
+    def MemorysourceMaxNum: Int = profile.MemorysourceMaxNum
+    def Tensor_MN: Int = profile.Tensor_MN
+    def Tensor_K: Int = profile.Tensor_K
+    def Matrix_MN: Int = profile.Matrix_MN
+    def ReduceWidthByte: Int = profile.ReduceWidthByte
+    def TrLoader0ReadFromMemoryFIFODepth: Int = profile.TrLoader0ReadFromMemoryFIFODepth
+    def TrLoader1ReadFromMemoryFIFODepth: Int = profile.TrLoader1ReadFromMemoryFIFODepth
+    def AccLoader0ReadFromMemoryFIFODepth: Int = profile.AccLoader0ReadFromMemoryFIFODepth
+    def TaskCtrlIssueWindowDepth: Int = profile.TaskCtrlIssueWindowDepth
+    def MsyncRegs: Int = profile.MsyncRegs
+    def Debug: CuteDebugParams = profile.Debug
+    def MatrixExtension: MatrixIsaParams = profile.MatrixExtension
+    def TrLoadResponseFifoDepth: Int = profile.TrLoadResponseFifoDepth
+    def AccLoader0FillQueueDepth: Int = profile.AccLoader0FillQueueDepth
+    def ResponseBridgeQueueDepth: Int = profile.ResponseBridgeQueueDepth
+    def AccStorer0DirectAckCountMode: Boolean = profile.AccStorer0DirectAckCountMode
+    def EnableOmegaInputQueue: Boolean = profile.EnableOmegaInputQueue
+
+    val parsedLoaderBridgeChannelConfig = profile.channels.copy(trStore = profile.channels.trStorer0)
     val TrLoader0ChannelMode = parsedLoaderBridgeChannelConfig.trLoader0
     val TrLoader1ChannelMode = parsedLoaderBridgeChannelConfig.trLoader1
     val AccLoader0ChannelMode = parsedLoaderBridgeChannelConfig.accLoader0
     val AccStorer0ChannelMode = parsedLoaderBridgeChannelConfig.accStorer0
     val TrStorer0RequestChannelCount = parsedLoaderBridgeChannelConfig.trStoreRequestChannelCount
     val TrStorer0ChannelMode = parsedLoaderBridgeChannelConfig.trStorer0
-    // Old omitted-AS configurations retain their previous parameter checks.
-    if (LoaderBridgeChannelConfig.trim.toUpperCase.startsWith("TL0") ||
-        LoaderBridgeChannelConfig.trim.toUpperCase.matches(".*AS[1248]$")) {
-      require(TrStorer0RequestChannelCount <= TrMatrixRegNBanks,
-        s"TS0 request width ($TrStorer0RequestChannelCount) exceeds TR banks ($TrMatrixRegNBanks)")
-    }
 
     val TrLoader0RouteDescriptor = ResponseChannelHelper.LoaderRouteDescriptor(
       "A", TrLoader0ChannelMode, TrMatrixRegNBanks, log2Ceil(TrMatrixRegBankNEntries))
@@ -677,31 +720,8 @@ case class CuteParams(
     val AccStorer0RouteDescriptor = ResponseChannelHelper.LoaderRouteDescriptor(
       "CStore", AccStorer0ChannelMode, AccMatrixRegNBanks, log2Ceil(AccMatrixRegBankNEntries))
 
-    require(
-      AccLoader0ChannelMode.isLegacy == AccStorer0ChannelMode.isLegacy,
-      s"mixed legacy/parameterized C loader modes are not supported now: ${parsedLoaderBridgeChannelConfig.render}"
-    )
-    require(TrMatrixRegNBanks >= 1 && isPow2(TrMatrixRegNBanks),
-      s"TrMatrixRegNBanks ($TrMatrixRegNBanks) must be a positive power of two")
-    require(AccMatrixRegNBanks >= 1 && isPow2(AccMatrixRegNBanks),
-      s"AccMatrixRegNBanks ($AccMatrixRegNBanks) must be a positive power of two")
-    require(L2NBanks >= 1 && isPow2(L2NBanks),
-      s"L2NBanks ($L2NBanks) must be a positive power of two")
-    Seq(
-      "A" -> TrLoader0ChannelMode,
-      "B" -> TrLoader1ChannelMode,
-      "CLoad" -> AccLoader0ChannelMode,
-      "CStore" -> AccStorer0ChannelMode
-    ).foreach { case (name, mode) =>
-      require(Seq(1, 2, 4, 8).contains(mode.responseChannelCount),
-        s"$name response channel count (${mode.responseChannelCount}) must be one of 1/2/4/8")
-    }
-    require(ABPerfectBatchWindowDepth >= 1 && isPow2(ABPerfectBatchWindowDepth),
-        s"ABPerfectBatchWindowDepth ($ABPerfectBatchWindowDepth) must be a positive power of two")
-    require(ABBatchSchedule.modes.contains(ABBatchScheduleMode), "unsupported AB batch schedule mode")
-    require(ABBatchRotateOffset >= 0 && ABBatchPermutationMul > 0,
-        "AB batch offset must be non-negative and multiplier must be positive")
-    if (L2NBanks == 8 && parsedLoaderBridgeChannelConfig.copy(trStorer0 = ResponseChannelHelper.LegacyLoaderMode) ==
+    require(L2NBanks > 0 && isPow2(L2NBanks), s"L2NBanks ($L2NBanks) must be a positive power of two")
+    if (L2NBanks == 8 && parsedLoaderBridgeChannelConfig.copy(trStore = ResponseChannelHelper.LegacyLoaderMode) ==
       ResponseChannelHelper.LoaderBridgeChannelConfig(
         ResponseChannelHelper.ParameterizedLoaderMode(8),
         ResponseChannelHelper.ParameterizedLoaderMode(8),
@@ -712,38 +732,8 @@ case class CuteParams(
           s"L2=$L2NBanks AB=$TrMatrixRegNBanks C=$AccMatrixRegNBanks")
     }
 
-    // require(ReduceWidthByte == 64, "FP8/4 now only support 512 bit reduce width")
-    require(outsideDataWidth == 512 || outsideDataWidth == 256, "currently only support 512/256 bit outsideDataWidth")
-    require(ReduceWidthByte == 64 || ReduceWidthByte == 32, "currently only support 512/256 bit ReduceWidth")
-    require(outsideDataWidth >= ReduceWidthByte * 8, "outsideDataWidth must be larger than or equal to ReduceWidthByte")
-    require((outsideDataWidth & (outsideDataWidth - 1)) == 0, "outsideDataWidth must be power of 2")
-    require((MemoryDataWidth & (MemoryDataWidth - 1)) == 0, "MemoryDataWidth must be power of 2")
-    require((VectorWidth & (VectorWidth - 1)) == 0, "VectorWidth must be power of 2")
-    require((ApplicationMaxTensorSize & (ApplicationMaxTensorSize - 1)) == 0, "ApplicationMaxTensorSize must be power of 2")
-    // require((MMUAddrWidth & (MMUAddrWidth - 1)) == 0, "MMUAddrWidth must be power of 2" )
-    require((LLCSourceMaxNum & (LLCSourceMaxNum - 1)) == 0, "LLCSourceMaxNum must be power of 2")
-    require((MemorysourceMaxNum & (MemorysourceMaxNum - 1)) == 0, "MemorysourceMaxNum must be power of 2")
-    require((Tensor_MN & (Tensor_MN - 1)) == 0, "Tensor_MN must be power of 2")
-    require((Tensor_K & (Tensor_K - 1)) == 0, "Tensor_K must be power of 2")
-    require((Matrix_MN & (Matrix_MN - 1)) == 0, "Matrix_MN must be power of 2")
-    require((ReduceWidthByte & (ReduceWidthByte - 1)) == 0, "ReduceWidthByte must be power of 2")
-    require((ResultWidthByte & (ResultWidthByte - 1)) == 0, "ResultWidthByte must be power of 2")
-    require((ResultFIFODepth & (ResultFIFODepth - 1)) == 0, "ResultFIFODepth must be power of 2")
-    require((TrLoader0ReadFromMemoryFIFODepth & (TrLoader0ReadFromMemoryFIFODepth - 1)) == 0, "TrLoader0ReadFromMemoryFIFODepth must be power of 2")
-    require((TrLoader1ReadFromMemoryFIFODepth & (TrLoader1ReadFromMemoryFIFODepth - 1)) == 0, "TrLoader1ReadFromMemoryFIFODepth must be power of 2")
-    require((AccStorer0ReadFromMatrixRegFIFODepth & (AccStorer0ReadFromMatrixRegFIFODepth - 1)) == 0, "AccStorer0ReadFromMatrixRegFIFODepth must be power of 2")
-    require((AccLoader0ReadFromMemoryFIFODepth & (AccLoader0ReadFromMemoryFIFODepth - 1)) == 0, "AccLoader0ReadFromMemoryFIFODepth must be power of 2")
-    require((VecTaskInstBufferDepth & (VecTaskInstBufferDepth - 1)) == 0, "VecTaskInstBufferDepth must be power of 2")
-    require((VecTaskInstBufferSize & (VecTaskInstBufferSize - 1)) == 0, "VecTaskInstBufferSize must be power of 2")
-    require((VecTaskDataBufferDepth & (VecTaskDataBufferDepth - 1)) == 0, "VecTaskDataBufferDepth must be power of 2")
-    require(TrLoadResponseFifoDepth >= 1, "TRLoadResponseFifoDepth must be >= 1")
-    require(AccLoader0FillQueueDepth >= 1, "AccLoader0FillQueueDepth must be >= 1")
-    require(ResponseBridgeQueueDepth >= 1, "ResponseBridgeQueueDepth must be >= 1")
-    require(Seq(4, 8, 16).contains(TaskCtrlIssueWindowDepth), "TaskCtrlIssueWindowDepth only supports 4/8/16")
-    require(Seq(8, 16, 32).contains(MsyncRegs), "MsyncRegs only supports 8/16/32")
-    require((FPEparams.MinGroupSize == 16), "FPEparams.MinGroupSize must be 16")
-    require((FPEparams.MinDataTypeWidth == 4), "FPEparams.MinDataTypeWidth must be 4")
-    require((FPEparams.ScaleElementWidth == 8), "FPEparams.ScaleElementWidth must be 8")
+    require(Set(256, 512)(outsideDataWidth), s"unsupported external data width: $outsideDataWidth")
+    require(outsideDataWidthByte >= ReduceWidthByte, "external beat must contain a reduction group")
 
     def cuteFpeConfig: CuteFpeConfig = MatrixExtension.fpeConfig
     def cuteFpeParams: CuteFpeParameters = CuteFpeParametersFromCuteParams(this)
@@ -752,7 +742,6 @@ case class CuteParams(
     def ReduceWidth = ReduceWidthByte * 8
     def TrLoadNeedsFillTable = ReduceWidthByte < outsideDataWidthByte //buffer returned memory data when it cannot be written in one cycle
     def ResultWidth = ResultWidthByte * 8
-    def ApplicationMaxTensorSizeBitSize = log2Ceil(ApplicationMaxTensorSize) + 1
     def MMUDataWidth = outsideDataWidth //MMU data bus width
     def MMUMaskWidth = MMUDataWidth / 8 //MMU mask width
     def MMUDataWidthBitSize = log2Ceil(MMUDataWidth) + 1 //effective data-bit count of the MMU data bus
@@ -761,8 +750,6 @@ case class CuteParams(
     def SoureceMaxNum = math.max(LLCSourceMaxNum, MemorysourceMaxNum)
     def SoureceMaxNumBitSize = log2Ceil(SoureceMaxNum) + 1
 
-    def P3AddNum = ReduceWidth / 4 / FPEparams.MinGroupSize
-    def P2AddNum = ReduceWidth / (P3AddNum * 16)
 
     def ReduceGroupSize  = Tensor_K/ReduceWidthByte    //number of ReduceVectors for K to be stored, not the K size
     def mmaMaxMNGroupsPerAxis: Int = Tensor_MN / Matrix_MN
@@ -792,8 +779,6 @@ case class CuteParams(
     def Trans_Load_Size = outsideDataWidthByte / TrMatrixRegNBanks
     def TrMatrixReg_Total_Bandwidth = TrMatrixRegNBanks * TrMatrixRegEntryByteSize  //total bandwidth of TrMatrixReg
     def AccMatrixReg_Total_Bandwidth = AccMatrixRegNBanks * AccMatrixRegEntryByteSize  //total bandwidth of AccMatrixReg
-    def TrMatrixReg_Total_Bandwidth_Bit = TrMatrixRegNBanks * TrMatrixRegEntryByteSize * 8  //total bandwidth of TrMatrixReg
-    def AccMatrixReg_Total_Bandwidth_Bit = AccMatrixRegNBanks * AccMatrixRegEntryByteSize * 8  //total bandwidth of AccMatrixReg
     def TrMatrixRegBankSize = TrMatrixRegSize / TrMatrixRegNBanks
     def AccMatrixRegBankSize = AccMatrixRegSize / AccMatrixRegNBanks
     def TrMatrixRegBankNEntries = TrMatrixRegBankSize / TrMatrixRegEntryByteSize
@@ -802,7 +787,7 @@ case class CuteParams(
     /**
      * Scale Factor Parameters
      */
-    def ScaleWidth = ReduceWidthByte * 8 * FPEparams.ScaleElementWidth / FPEparams.MinDataTypeWidth / FPEparams.MinGroupSize   // maximum bit width needed for one group scale
+    def ScaleWidth = ReduceWidthByte * 8 * CuteFpeFormat.ScaleElementWidth / CuteFpeFormat.MinDataTypeWidth / CuteFpeFormat.MinGroupSize   // maximum bit width needed for one group scale
     def ABScaleSize = Tensor_MN * ReduceGroupSize * ScaleWidth
     def ABScaleNSlices = outsideDataWidth / ScaleWidth / ReduceGroupSize  // maximum scale length for one Tensor_K per slice
     def ABScaleBankNEntries = ABScaleSize / (ABScaleNSlices * ScaleWidth * ReduceGroupSize)
@@ -818,42 +803,18 @@ trait HasCuteParams {
     def cuteMatrixExtension: MatrixIsaParams = cuteParams.MatrixExtension
     def cuteFpeConfig: CuteFpeConfig = cuteParams.cuteFpeConfig
 
-    def enableMteInt8: Boolean = cuteFpeConfig.enableInt8Int32
-    def enableMteFp8: Boolean = cuteFpeConfig.hasAny(FpeOp.Fp8)
-    def enableMteFp16: Boolean = cuteFpeConfig.enableFp16Fp32 || cuteMatrixExtension.enableFp16Fp16
-    def enableMteBf16: Boolean = cuteFpeConfig.enabledOps(FpeOp.BF16BF16F32)
-    def enableMteTf32: Boolean = cuteFpeConfig.enableTf32Fp32
-    def enableMteNvfp4: Boolean = false
-    def enableMteMxfp8: Boolean = false
-    def enableMteMxfp4: Boolean = false
-
-    def MMUParams: CuteMMUParams = cuteParams.MMUParams
     def DebugParams: CuteDebugParams = cuteParams.Debug
-    def v3config: Cutev3extParams = cuteParams.v3config
-    def FPEparams: CuteFPEParams = cuteParams.FPEparams
 
     def TaskCtrlIssueWindowDepth = cuteParams.TaskCtrlIssueWindowDepth
-    def TaskCtrlIssueWindowDepthBitSize = log2Ceil(TaskCtrlIssueWindowDepth)
     def CuteMsyncRegs = cuteParams.MsyncRegs
     def CuteMsyncRegIdxWidth = log2Ceil(CuteMsyncRegs)
 
     def DecodedAmuCtrlFIFODepth = TaskCtrlIssueWindowDepth  // Decoded AMU instruction FIFO depth, tied to the issue window
-    def DecodedAmuCtrlFIFODepthBitSize = log2Ceil(DecodedAmuCtrlFIFODepth) // Bit width of the decoded AMU instruction FIFO depth
 
     def TrMatrixRegCount = 4
     def AccMatrixRegCount = 4
     def TrMatrixRegIdWidth = log2Ceil(TrMatrixRegCount)
     def AccMatrixRegIdWidth = log2Ceil(AccMatrixRegCount)
-    def MatrixRegIdWidth = TrMatrixRegIdWidth max AccMatrixRegIdWidth
-
-    def vpnBits = MMUParams.vpnBits
-    def ppnBits = MMUParams.ppnBits
-    def pgIdxBits = MMUParams.pgIdxBits
-    def vaddrBits = MMUParams.vaddrBits
-    def paddrBits = MMUParams.paddrBits
-    def corePAddrBits = MMUParams.corePAddrBits
-
-    def TaskCtrl_AutoClear = v3config.TaskCtrl_AutoClear
 
     def YJPDebugEnable      = DebugParams.YJPDebugEnable
     def YJPADCDebugEnable   = DebugParams.YJPADCDebugEnable
@@ -862,15 +823,10 @@ trait HasCuteParams {
     def YJPTrLoader0DebugEnable   = DebugParams.YJPTrLoader0DebugEnable
     def YJPTrLoader1DebugEnable   = DebugParams.YJPTrLoader1DebugEnable
     def YJPAccMemoryDebugEnable   = DebugParams.YJPAccMemoryDebugEnable
-    def YJPTASKDebugEnable        = DebugParams.YJPTASKDebugEnable
-    def YJPVECDebugEnable         = DebugParams.YJPVECDebugEnable
     def YJPMACDebugEnable         = DebugParams.YJPMACDebugEnable
-    def YJPPEDebugEnable          = DebugParams.YJPPEDebugEnable
-    def YJPAfterOpsDebugEnable    = DebugParams.YJPAfterOpsDebugEnable
 
     def outsideDataWidth = cuteParams.outsideDataWidth
     def outsideDataWidthByte = cuteParams.outsideDataWidthByte
-    def MemoryDataWidth = cuteParams.MemoryDataWidth
     def ReduceWidthByte = cuteParams.ReduceWidthByte
     def ReduceWidth = cuteParams.ReduceWidth
     def mxfp8ScaleWidth = ReduceWidth * 8 / 8 / 32 //total scale width accepted by one PE per cycle [single scale width 8-bit, single element width 4-bit, groupsize 32]
@@ -879,9 +835,6 @@ trait HasCuteParams {
     def TrLoadNeedsFillTable = cuteParams.TrLoadNeedsFillTable
     def ResultWidthByte = cuteParams.ResultWidthByte
     def ResultWidth = cuteParams.ResultWidth
-    def VectorWidth = cuteParams.VectorWidth
-    def ApplicationMaxTensorSize = cuteParams.ApplicationMaxTensorSize
-    def ApplicationMaxTensorSizeBitSize = cuteParams.ApplicationMaxTensorSizeBitSize
     def MMUAddrWidth = cuteParams.MMUAddrWidth
     def MMUDataWidth = cuteParams.MMUDataWidth
     def MMUMaskWidth = cuteParams.MMUMaskWidth
@@ -908,8 +861,6 @@ trait HasCuteParams {
     def Trans_Load_Size = cuteParams.Trans_Load_Size
     def TrMatrixReg_Total_Bandwidth = cuteParams.TrMatrixReg_Total_Bandwidth
     def AccMatrixReg_Total_Bandwidth = cuteParams.AccMatrixReg_Total_Bandwidth
-    def TrMatrixReg_Total_Bandwidth_Bit = cuteParams.TrMatrixReg_Total_Bandwidth_Bit
-    def AccMatrixReg_Total_Bandwidth_Bit = cuteParams.AccMatrixReg_Total_Bandwidth_Bit
     def TrMatrixRegBankSize = cuteParams.TrMatrixRegBankSize
     def AccMatrixRegBankSize = cuteParams.AccMatrixRegBankSize
     def TrMatrixRegBankNEntries = cuteParams.TrMatrixRegBankNEntries
@@ -917,14 +868,9 @@ trait HasCuteParams {
     def ScaleWidth = cuteParams.ScaleWidth
     def ABScaleBankNEntries = cuteParams.ABScaleBankNEntries
     def ABScaleNSlices = cuteParams.ABScaleNSlices
-    def ResultFIFODepth = cuteParams.ResultFIFODepth
     def TrLoader0ReadFromMemoryFIFODepth = cuteParams.TrLoader0ReadFromMemoryFIFODepth
     def TrLoader1ReadFromMemoryFIFODepth = cuteParams.TrLoader1ReadFromMemoryFIFODepth
-    def AccStorer0ReadFromMatrixRegFIFODepth = cuteParams.AccStorer0ReadFromMatrixRegFIFODepth
     def AccLoader0ReadFromMemoryFIFODepth = cuteParams.AccLoader0ReadFromMemoryFIFODepth
-    def VecTaskInstBufferDepth = cuteParams.VecTaskInstBufferDepth
-    def VecTaskInstBufferSize = cuteParams.VecTaskInstBufferSize
-    def VecTaskDataBufferDepth = cuteParams.VecTaskDataBufferDepth
     def TrLoadResponseFifoDepth = cuteParams.TrLoadResponseFifoDepth
     def AccLoader0FillQueueDepth = cuteParams.AccLoader0FillQueueDepth
     def ResponseBridgeQueueDepth = cuteParams.ResponseBridgeQueueDepth
@@ -934,14 +880,8 @@ trait HasCuteParams {
     def EnableMatrixPrefetch = cuteParams.EnableMatrixPrefetch
     def DifftestAsyncClockName = cuteParams.DifftestAsyncClockName
     def L2NBanks = cuteParams.L2NBanks
-    def LoaderBridgeChannelConfig = cuteParams.LoaderBridgeChannelConfig
     def EnableOmegaInputQueue = cuteParams.EnableOmegaInputQueue
-    def ABPerfectBatchWindowDepth = cuteParams.ABPerfectBatchWindowDepth
-    def ABPerfectBatchSeedEnable = cuteParams.ABPerfectBatchSeedEnable
-    def ABBatchScheduleEnable: Boolean = cuteParams.ABBatchScheduleEnable
-    def ABBatchScheduleMode: String = cuteParams.ABBatchScheduleMode
-    def ABBatchRotateOffset: Int = cuteParams.ABBatchRotateOffset
-    def ABBatchPermutationMul: Int = cuteParams.ABBatchPermutationMul
+    def abBatchSchedule: ABBatchSchedule = cuteParams.profile.abBatchSchedule
     def parsedLoaderBridgeChannelConfig = cuteParams.parsedLoaderBridgeChannelConfig
     def TrLoader0ChannelMode = cuteParams.TrLoader0ChannelMode
     def TrLoader1ChannelMode = cuteParams.TrLoader1ChannelMode
@@ -962,19 +902,6 @@ trait HasCuteParams {
     def AccLoader0RouteDescriptor = cuteParams.AccLoader0RouteDescriptor
     def AccStorer0RouteDescriptor = cuteParams.AccStorer0RouteDescriptor
 
-    def MinGroupSize = FPEparams.MinGroupSize //minimum compute group size of FPE
-    def MinDataTypeWidth = FPEparams.MinDataTypeWidth //minimum data type width of FPE
-    def ScaleElementWidth = FPEparams.ScaleElementWidth //FPE scale element width
-
-    def cmptreelayers = FPEparams.cmptreelayers //FPE compute tree depth
-    def fp8cmptreelayers = FPEparams.fp8cmptreelayers 
-
-    def P3AddNum :Int = cuteParams.P3AddNum //number of P3 adders in FPE
-    def P2AddNum :Int = cuteParams.P2AddNum
-
-    def FP4P0AddNum :Int = FPEparams.FP4P0AddNum
-    def FP4P1AddNum :Int = 16 / FP4P0AddNum
-
     def ScaleVecWidth(computeType : UInt) : UInt = {
         val scaleVecWidth = Wire(UInt(4.W))
         scaleVecWidth := 0.U
@@ -987,28 +914,12 @@ trait HasCuteParams {
         scaleVecWidth
     }
 
-    def DEBUG_FP8 = false
-    def DEBUG_FP4 = false
 }
 
 case class CuteFpeParametersFromCuteParams(cuteParams: CuteParams) extends CuteFpeParameters {
-    private def fpeParams: CuteFPEParams = cuteParams.FPEparams
-
     def cuteFpeConfig: CuteFpeConfig = cuteParams.cuteFpeConfig
 
     def ReduceWidth: Int = cuteParams.ReduceWidth
-    def ResultWidth: Int = cuteParams.ResultWidth
-    def MinGroupSize: Int = fpeParams.MinGroupSize
-    def MinDataTypeWidth: Int = fpeParams.MinDataTypeWidth
-    def ScaleElementWidth: Int = fpeParams.ScaleElementWidth
-    def cmptreelayers: Int = fpeParams.cmptreelayers
-    def fp8cmptreelayers: Int = fpeParams.fp8cmptreelayers
-
-    def P3AddNum: Int = cuteParams.P3AddNum
-    def P2AddNum: Int = cuteParams.P2AddNum
-    def FP4P0AddNum: Int = fpeParams.FP4P0AddNum
-    def FP4P1AddNum: Int = 16 / FP4P0AddNum
-
     def DEBUG_FP8: Boolean = false
     def DEBUG_FP4: Boolean = false
 }
@@ -1034,33 +945,37 @@ class AfterOpsInterface()(implicit p: Parameters) extends CuteBundle{
     val VecInstQueueID = UInt(1.W)
 }
 
-class VPUInterface_Input()(implicit p: Parameters) extends CuteBundle{
+class VPUInterface_Input(vectorWidth: Int = 256)(implicit p: Parameters) extends CuteBundle{
+    require(isPow2(vectorWidth))
     val inst_uop = Output(UInt(32.W))
-    val inst_src0 = Output(UInt(VectorWidth.W))
-    val inst_src1 = Output(UInt(VectorWidth.W))
+    val inst_src0 = Output(UInt(vectorWidth.W))
+    val inst_src1 = Output(UInt(vectorWidth.W))
     val inst_src0_type = Output(UInt(2.W))//from register or input
     val inst_src1_type = Output(UInt(2.W))//from register or input
     val inst_dest_type = Output(UInt(2.W))//write back to register or output
     val stream_id = Output(UInt(log2Ceil(Matrix_MN*Matrix_MN+10).W))//stream data ID
 }
 
-class VPUInterface_Output()(implicit p: Parameters) extends CuteBundle{
+class VPUInterface_Output(vectorWidth: Int = 256)(implicit p: Parameters) extends CuteBundle{
+    require(isPow2(vectorWidth))
     val stream_id = Output(UInt(log2Ceil(Matrix_MN*Matrix_MN+10).W))//stream data ID
-    val stream_data = Output(UInt(VectorWidth.W))//stream data can carry extra information that is also returned; later it can be used to configure some VPU implicit registers or kept in VPU implicit registers visible to uops, such as the next scale or bias
+    val stream_data = Output(UInt(vectorWidth.W))//stream data can carry extra information that is also returned; later it can be used to configure some VPU implicit registers or kept in VPU implicit registers visible to uops, such as the next scale or bias
 }
 
-class VPUInterfaceIO()(implicit p: Parameters) extends CuteBundle{
-    val VPU_Input = (DecoupledIO(new VPUInterface_Input))
-    val VPU_Output = Flipped(DecoupledIO(new VPUInterface_Output))
+class VPUInterfaceIO(vectorWidth: Int = 256)(implicit p: Parameters) extends CuteBundle{
+    val VPU_Input = (DecoupledIO(new VPUInterface_Input(vectorWidth)))
+    val VPU_Output = Flipped(DecoupledIO(new VPUInterface_Output(vectorWidth)))
 }
 
 
-class VectorInterfaceIO()(implicit p: Parameters) extends CuteBundle{
+class VectorInterfaceIO(vectorWidth: Int = 256, instBufferCount: Int = 8)(implicit p: Parameters) extends CuteBundle{
 
-    //can accept per-cycle data from AfterOpsInterface matching VectorWidth
-    val VecTask = DecoupledIO(UInt(log2Ceil(VecTaskInstBufferSize).W))
-    val VectorDataIn     = DecoupledIO(UInt((VectorWidth).W))
-    val VectorDataOut     = Flipped(DecoupledIO(UInt((VectorWidth).W)))
+    require(isPow2(vectorWidth) && isPow2(instBufferCount))
+
+    //can accept per-cycle data from AfterOpsInterface matching vectorWidth
+    val VecTask = DecoupledIO(UInt(log2Ceil(instBufferCount).W))
+    val VectorDataIn     = DecoupledIO(UInt((vectorWidth).W))
+    val VectorDataOut     = Flipped(DecoupledIO(UInt((vectorWidth).W)))
 }
 
 

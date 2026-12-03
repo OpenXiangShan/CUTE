@@ -16,11 +16,21 @@ class ABBatchScheduleSpec extends AnyFlatSpec with ChiselScalatestTester {
     case PerfCounterOptionsKey => PerfCounterOptions(
       enablePerfPrint = false, enablePerfDB = false,
       perfLevel = XSPerfLevel.NORMAL, perfDBHartID = 0)
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      LoaderBridgeChannelConfig = bridgeConfig, L2NBanks = 8, Tensor_K = 512,
-      ABBatchScheduleEnable = enabled, ABBatchScheduleMode = mode,
-      ABBatchRotateOffset = 1, ABBatchPermutationMul = multiplier,
-      Debug = CuteDebugParams.NoDebug, EnableDifftest = false)
+    case CuteParamsKey =>
+      val schedule = mode match {
+        case "Rotate" if enabled => ABBatchSchedule.Rotate(1)
+        case "Permute" if enabled => ABBatchSchedule.Permute(1, multiplier)
+        case _ => ABBatchSchedule.Natural
+      }
+      CuteParams(
+        profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+          Tensor_K = 512,
+          abBatchSchedule = schedule,
+          Debug = CuteDebugParams.NoDebug
+        ).withChannels(bridgeConfig),
+        L2NBanks = 8,
+        EnableDifftest = false
+      )
   })
 
   for {

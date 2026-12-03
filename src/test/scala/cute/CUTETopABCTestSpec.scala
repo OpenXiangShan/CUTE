@@ -16,15 +16,17 @@ object TrMatrixStoreTestParams {
       enablePerfDB = false,
       perfLevel = XSPerfLevel.NORMAL,
       perfDBHartID = 0)
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      Tensor_MN = 64,
-      Tensor_K = 64,
-      Matrix_MN = banks,
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+        Tensor_MN = 64,
+        Tensor_K = 64,
+        Matrix_MN = banks,
+        ReduceWidthByte = entryBytes,
+        Debug = CuteDebugParams.NoDebug
+      ).withChannels(s"A${banks}B${banks}CL${banks}CS${banks}"),
       L2NBanks = banks,
-      ReduceWidthByte = entryBytes,
-      LoaderBridgeChannelConfig = s"A${banks}B${banks}CL${banks}CS${banks}",
-      Debug = CuteDebugParams.NoDebug,
-      EnableDifftest = false)
+      EnableDifftest = false
+    )
   })
 }
 
@@ -37,11 +39,11 @@ class CUTETopABCTestSpec extends AnyFlatSpec with ChiselScalatestTester {
       enablePerfDB = false,
       perfLevel = XSPerfLevel.NORMAL,
       perfDBHartID = 0)
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      LoaderBridgeChannelConfig = "A8B8CL8CS8",
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(Debug = CuteDebugParams.NoDebug).withChannels("A8B8CL8CS8"),
       L2NBanks = 8,
-      Debug = CuteDebugParams.NoDebug,
-      EnableDifftest = false)
+      EnableDifftest = false
+    )
   })
 
   private def lsuData(
@@ -252,13 +254,15 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
           enablePerfDB = false,
           perfLevel = XSPerfLevel.NORMAL,
           perfDBHartID = 0)
-        case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-          Tensor_MN = 128,
-          Tensor_K = 64,
-          LoaderBridgeChannelConfig = loaderConfig,
-          MatrixExtension = MatrixIsaParams(enableInt8Int32 = true),
-          Debug = CuteDebugParams.NoDebug,
-          EnableDifftest = false)
+        case CuteParamsKey => CuteParams(
+          profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+            Tensor_MN = 128,
+            Tensor_K = 64,
+            isa = MatrixIsaParams(enableInt8Int32 = true),
+            Debug = CuteDebugParams.NoDebug
+          ).withChannels(loaderConfig),
+          EnableDifftest = false
+        )
       })
       ChiselDB.init(false)
       Constantin.init(false)
@@ -482,11 +486,17 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
     val mode = channels.map(_.toString).getOrElse("L")
     it should s"preserve data, paired reads and ACK drain with $banks banks, $entryBytes bytes, TS0$mode, $tensorRows rows, K$tensorBytes" in {
       implicit val p: Parameters = new Config((_, _, _) => {
-        case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-          Tensor_MN = tensorRows, Tensor_K = tensorBytes, Matrix_MN = banks,
-          ReduceWidthByte = entryBytes, L2NBanks = banks,
-          LoaderBridgeChannelConfig = s"TL0LTL1LAL0LTS0${mode}AS0L",
-          Debug = CuteDebugParams.NoDebug, EnableDifftest = false)
+        case CuteParamsKey => CuteParams(
+          profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+            Tensor_MN = tensorRows,
+            Tensor_K = tensorBytes,
+            Matrix_MN = banks,
+            ReduceWidthByte = entryBytes,
+            Debug = CuteDebugParams.NoDebug
+          ).withChannels(s"TL0LTL1LAL0LTS0${mode}AS0L"),
+          L2NBanks = banks,
+          EnableDifftest = false
+        )
       })
       test(new TrStorerBackendHarness(channels)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         dut.clock.setTimeout(20000)
