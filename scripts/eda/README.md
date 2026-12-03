@@ -23,9 +23,10 @@ standard-cell library. For power, also configure VCS and `pt_shell`.
 
 Use these directories on node033 with the runner running as `cirunner`.
 
-- `/nfs/home/cirunner/cute-eda/profile` holds the site profile described below.
-- `/nfs/home/cirunner/cute-eda/state` is a private writable directory outside
-  the checkout. Provision enough space for netlists and FSDB waveforms.
+- `/nfs/home/cirunner/ci-runner-cute/profile` holds the site profile described below.
+- `/nfs/home/cirunner/ci-runner-cute/state` holds evaluation logs and artifacts outside
+  the checkout. The runner can write to it and the `kunminghu` group can
+  read evaluation products. Provision space for netlists and FSDB waveforms.
 
 The job writes the evaluation status and numerical summary to GitHub.
 Under the state directory, `runs/<run-id>-<attempt>/` holds the driver log and
@@ -81,7 +82,7 @@ SRAM mode, synthesis scripts and memory generator. Timing uses empty SRAM
 black boxes, so synthesis avoids expanding SRAM storage into registers. The
 reported area excludes SRAM cells and timing paths inside the SRAMs. Power
 uses a separate macro-mapped netlist and cache key. Use the same profile and
-workload when comparing revisions. The private results retain the setup, hold
+workload when comparing revisions. The results retain the setup, hold
 and area reports. The power job retains the switching activity report for
 checking FSDB annotation.
 
