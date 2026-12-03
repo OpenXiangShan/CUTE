@@ -18,17 +18,21 @@ which workflows can use it.
 
 Install Git, Make, Python 3, Mill, firtool and the Java version used by the
 CUTE build. Make the tools available to the runner account on PATH.
-For timing and area, configure `dc_shell`, its license environment and the
-standard-cell library. For power, also configure VCS and `pt_shell`.
 
 Use these directories on node033 with the runner running as `cirunner`.
 
+- `/nfs/share/cute-eda/node-env.sh` is the site-managed launcher. It sets up the
+  EDA environment and runs the command passed by the workflow. The runner
+  account needs read access. If the launcher script changes, update its
+  SHA-256 checksum in the workflow.
 - `/nfs/home/cirunner/ci-runner-cute/profile` holds the site profile described below.
 - `/nfs/home/cirunner/ci-runner-cute/state` holds evaluation logs and artifacts outside
   the checkout. The runner can write to it and the `kunminghu` group can
   read evaluation products. Provision space for netlists and FSDB waveforms.
 
-The job writes the evaluation status and numerical summary to GitHub.
+The job shows phase starts, completions and driver errors in the GitHub job
+log. After a successful evaluation, it posts the numerical summary to GitHub.
+Full tool output stays in the phase logs on the runner.
 Under the state directory, `runs/<run-id>-<attempt>/` holds the driver log and
 per-attempt reports, and `netlists/` holds cached netlists and synthesis reports.
 The job evaluates the selected revision in the runner's checkout. Before each
