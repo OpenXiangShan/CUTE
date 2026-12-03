@@ -31,7 +31,7 @@ jobs:
       - name: Check out the dispatch revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Run the EDA evaluation
@@ -45,8 +45,12 @@ jobs:
           profile="$eda_root/profile"
           state="$eda_root/state"
           revision="${REVISION:-$GITHUB_SHA}"
+          if [[ "$revision" =~ ^[0-9a-f]{40}$ && "$revision" != "$GITHUB_SHA" ]] &&
+              [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --no-recurse-submodules --unshallow origin "$GITHUB_SHA"
+          fi
           if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]] ||
-              ! git merge-base --is-ancestor "$revision^{commit}" refs/remotes/origin/master 2>/dev/null; then
+              ! git merge-base --is-ancestor "$revision^{commit}" "$GITHUB_SHA" 2>/dev/null; then
             echo "::error::Use a full commit SHA reachable from CUTE master."
             exit 1
           fi
