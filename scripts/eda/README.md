@@ -31,7 +31,9 @@ Use these directories on node033 with the runner running as `cirunner`.
 The job writes the evaluation status and numerical summary to GitHub.
 Under the state directory, `runs/<run-id>-<attempt>/` holds the driver log and
 per-attempt reports, and `netlists/` holds cached netlists and synthesis reports.
-The job also creates its disposable worktree under the state directory.
+The job evaluates the selected revision in the runner's checkout. Before each
+run it clears the submodule working trees and keeps their Git objects in
+`.git/modules`, so `make init` can reuse them on the same runner.
 
 ## Site profile
 
