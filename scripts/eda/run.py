@@ -190,7 +190,11 @@ def power(netlist, profile_dir, results, env):
     }
 
 
-def evaluate(analysis, checkout, profile_dir, cache, results):
+def make_group_readable(directory):
+    subprocess.run(["chmod", "-R", "g+rX", directory], check=True)
+
+
+def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=False):
     revision = git(checkout, "rev-parse", "HEAD")
     if git(checkout, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("The CUTE checkout has tracked changes")
@@ -238,6 +242,8 @@ def evaluate(analysis, checkout, profile_dir, cache, results):
     with (cache / f"{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         reused = synthesize(checkout, difftest, profile_dir, netlist, results, env)
+        if group_readable:
+            make_group_readable(netlist)
     summary = {
         "CUTE commit": revision, "Difftest commit": difftest_sha, "Top": "TestTop",
         "Profile": profile["id"], "Tool and library bundle": profile["toolset_id"],
@@ -254,18 +260,24 @@ def evaluate(analysis, checkout, profile_dir, cache, results):
         summary.update(timing_metrics(netlist))
     (results / "netlist-cache-key").write_text(key + "\n")
     (results / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    if group_readable:
+        make_group_readable(results)
     return summary
 
 
 def main():
-    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("analysis", choices=("timing", "power"))
     for argument in ("checkout", "profile", "cache", "results"):
         parser.add_argument(argument, type=lambda value: Path(value).resolve())
     parser.add_argument("--github-summary", type=Path, help="append the evaluation summary as Markdown")
+    parser.add_argument("--group-readable", action="store_true", help="share results with the runner group")
     args = parser.parse_args()
-    summary = evaluate(args.analysis, args.checkout, args.profile, args.cache, args.results)
+    os.umask(0o027 if args.group_readable else 0o077)
+    summary = evaluate(
+        args.analysis, args.checkout, args.profile, args.cache, args.results,
+        group_readable=args.group_readable,
+    )
     if args.github_summary is not None:
         with args.github_summary.open("a") as output:
             output.write("## CUTE EDA evaluation\n\n")

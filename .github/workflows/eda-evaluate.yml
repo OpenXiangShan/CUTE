@@ -40,8 +40,8 @@ jobs:
           ANALYSIS: ${{ inputs.analysis }}
           REVISION: ${{ inputs.revision }}
         run: |
-          umask 077
-          eda_root=/nfs/home/cirunner/cute-eda
+          umask 027
+          eda_root=/nfs/home/cirunner/ci-runner-cute
           profile="$eda_root/profile"
           state="$eda_root/state"
           revision="${REVISION:-$GITHUB_SHA}"
@@ -55,7 +55,7 @@ jobs:
             *) echo "::error::Unknown EDA analysis."; exit 1 ;;
           esac
           run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$state/runs"
+          install -d -m 2750 "$state" "$state/runs" "$state/netlists"
           run_dir="$state/runs/$run_id"
           mkdir "$run_dir"
           scratch=$(mktemp -d "$state/worktree.XXXXXX")
@@ -70,8 +70,8 @@ jobs:
           git worktree add --detach "$checkout" "$revision"
 
           if ! python3 scripts/eda/run.py "$ANALYSIS" "$checkout" "$profile" \
-              "$state/netlists" "$run_dir/results" --github-summary "$GITHUB_STEP_SUMMARY" \
-              >"$run_dir/driver.log" 2>&1; then
+              "$state/netlists" "$run_dir/results" --group-readable \
+              --github-summary "$GITHUB_STEP_SUMMARY" >"$run_dir/driver.log" 2>&1; then
             echo "::error::EDA evaluation failed. See runs/$run_id/driver.log in the runner state directory."
             exit 1
           fi
