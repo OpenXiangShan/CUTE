@@ -173,8 +173,8 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     io.ToMatrixRegIO.LoadReadWriteRequest := Cat(0.U(1.W), Cat(HasScarhpadWrite, Cat(0.U(1.W), 0.U(1.W))))
     io.ToMatrixRegIO.StoreReadWriteRequest := Cat(HasScarhpadRead, Cat(0.U(1.W), Cat(0.U(1.W), 0.U(1.W))))
 
-    val ApplicationTensor_C_Stride_M = RegInit(0.U(MMUAddrWidth.W))
-    val ApplicationTensor_D_Stride_M = RegInit(0.U(MMUAddrWidth.W))
+    val ApplicationTensor_C_Stride_M = Reg(UInt(MMUAddrWidth.W))
+    val ApplicationTensor_D_Stride_M = Reg(UInt(MMUAddrWidth.W))
     val HasTail = RegInit(false.B)
     val TailByteMask = RegInit(0.U(log2Ceil(outsideDataWidthByte + 1).W))
     val N_Beat_Count = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
