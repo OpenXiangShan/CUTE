@@ -28,7 +28,9 @@ Use these directories on node033 with the runner running as `cirunner`.
   the checkout. The runner can write to it and the `kunminghu` group can
   read evaluation products. Provision space for netlists and FSDB waveforms.
 
-The job writes the evaluation status and numerical summary to GitHub.
+The job shows phase starts, completions and driver errors in the GitHub job
+log. After a successful evaluation, it posts the numerical summary to GitHub.
+Full tool output stays in the phase logs on the runner.
 Under the state directory, `runs/<run-id>-<attempt>/` holds the driver log and
 per-attempt reports, and `netlists/` holds cached netlists and synthesis reports.
 The job evaluates the selected revision in the runner's checkout. Before each

@@ -69,9 +69,10 @@ jobs:
           # Reset the submodule worktrees but keep their Git objects in .git/modules.
           git submodule deinit --force --all
 
+          driver_log="$run_dir/driver.log"
           if ! python3 "$driver/scripts/eda/run.py" "$ANALYSIS" "$GITHUB_WORKSPACE" "$profile" \
               "$state/netlists" "$run_dir/results" --group-readable \
-              --github-summary "$GITHUB_STEP_SUMMARY" >"$run_dir/driver.log" 2>&1; then
-            echo "::error::EDA evaluation failed. See runs/$run_id/driver.log in the runner state directory."
+              --github-summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$driver_log"; then
+            echo "::error::EDA evaluation failed. See $driver_log"
             exit 1
           fi

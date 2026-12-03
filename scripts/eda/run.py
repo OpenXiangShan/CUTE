@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,7 +27,13 @@ def git(checkout, *args):
     return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
 
 
+def require_tool(tool):
+    if shutil.which(tool) is None:
+        raise FileNotFoundError(f"{tool} is not on PATH. Configure it for the EDA runner account.")
+
+
 def run_command(command, cwd, log, timeout, env):
+    print(f"Starting {log.stem}", flush=True)
     with log.open("wb") as output:
         with subprocess.Popen(
             command, cwd=cwd, env=env, stdout=output,
@@ -39,6 +46,7 @@ def run_command(command, cwd, log, timeout, env):
                 raise
             if status:
                 raise subprocess.CalledProcessError(status, command)
+    print(f"Finished {log.stem}", flush=True)
 
 
 def require_files(directory, names):
@@ -125,8 +133,10 @@ def synthesize(checkout, difftest, profile_dir, netlist, results, env):
     outputs = ("TestTop.syn.v", "TestTop.sdc", "report_qor.rpt", "report_setup.rpt", "report_hold.rpt", "report_area.rpt")
     if netlist.exists():
         require_files(netlist, outputs)
+        print("Reusing cached synthesis", flush=True)
         return True
 
+    require_tool("dc_shell")
     (checkout / "difftest").symlink_to(difftest, target_is_directory=True)
     with tempfile.TemporaryDirectory(prefix=".synth-", dir=netlist.parent) as scratch:
         dc_work = Path(scratch) / "dc"
@@ -213,6 +223,8 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
     if difftest_sha != profile["difftest_commit"] or git(difftest, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("The difftest checkout must be clean and match difftest_commit")
 
+    if analysis == "power":
+        require_tool("pt_shell")
     sram_mode = "blackbox" if analysis == "timing" else "macro"
     env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
     env.update(
