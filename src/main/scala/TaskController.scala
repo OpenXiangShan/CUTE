@@ -1262,12 +1262,23 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
 
   when(retireFire) {
     val retireOH = slotOH(winHead)
+    val keepMask = (~retireOH)(WinDepth - 1, 0)
+
+    def clearRetiredDependency(mask: UInt): Unit = {
+      // Keep the update data separate so lowering retains the conditional register write.
+      val clearedMask = WireDefault(mask & keepMask)
+      dontTouch(clearedMask)
+      when((mask & retireOH).orR) {
+        mask := clearedMask
+      }
+    }
 
     for (i <- 0 until WinDepth) {
-      when(slots(i).valid) {
-        slots(i).waitCompleteMask := slots(i).waitCompleteMask & (~retireOH)(WinDepth - 1, 0)
-        slots(i).waitReadAMask := slots(i).waitReadAMask & (~retireOH)(WinDepth - 1, 0)
-        slots(i).waitReadBMask := slots(i).waitReadBMask & (~retireOH)(WinDepth - 1, 0)
+      val slot = slots(i)
+      when(slot.valid) {
+        clearRetiredDependency(slot.waitCompleteMask)
+        clearRetiredDependency(slot.waitReadAMask)
+        clearRetiredDependency(slot.waitReadBMask)
       }
     }
 
