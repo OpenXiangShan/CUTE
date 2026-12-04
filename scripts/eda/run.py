@@ -32,6 +32,19 @@ def require_tool(tool):
         raise FileNotFoundError(f"{tool} is not on PATH. Configure it for the EDA runner account.")
 
 
+def eda_tool_env(env):
+    # Let EDA tools reach the site license servers directly.
+    clean = {key: value for key, value in env.items()
+             if not key.startswith("PROXYCHAINS_")}
+    if "LD_PRELOAD" in clean:
+        libraries = re.split(r"[:\s]+", clean.pop("LD_PRELOAD").strip())
+        libraries = [lib for lib in libraries
+                     if lib and not Path(lib).name.startswith("libproxychains")]
+        if libraries:
+            clean["LD_PRELOAD"] = ":".join(libraries)
+    return clean
+
+
 def run_command(command, cwd, log, timeout, env):
     print(f"Starting {log.stem}", flush=True)
     with log.open("wb") as output:
@@ -149,18 +162,19 @@ def synthesize(checkout, difftest, profile_dir, netlist, results, env):
         run_command(elaborate, checkout, results / "elaborate.log", 3600, env)
         require_files(checkout / "build", ("TestTop.sv", "filelist.f"))
         filelist = dc_work / "rtl.f"
+        tool_env = eda_tool_env(env)
         if use_blackboxes:
             write_blackbox_filelist(checkout, filelist, results, env)
         else:
             run_command(
                 [profile_dir / "prepare-rtl", checkout / "build", filelist],
-                dc_work, results / "prepare-rtl.log", 3600, env,
+                dc_work, results / "prepare-rtl.log", 3600, tool_env,
             )
         require_files(dc_work, ("rtl.f",))
         run_command(
             ["dc_shell", "-f", SCRIPTS / "timing.tcl"], dc_work,
             results / "dc.log", TOOLS_TIMEOUT["timing"],
-            dict(env, CUTE_EDA_FILELIST=str(filelist)),
+            dict(tool_env, CUTE_EDA_FILELIST=str(filelist)),
         )
         require_files(dc_work, outputs)
         timing_metrics(dc_work)
@@ -170,6 +184,7 @@ def synthesize(checkout, difftest, profile_dir, netlist, results, env):
 
 
 def power(netlist, profile_dir, results, env):
+    env = eda_tool_env(env)
     run_command(
         [profile_dir / "simulate", netlist / "TestTop.syn.v", results, "int8-mma"],
         results, results / "vcs.log", 7 * 3600, env,
