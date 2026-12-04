@@ -10,7 +10,7 @@ import scala.collection.mutable
 
 object AccMemoryTransposeTestConfig {
   val params: Parameters = new Config((_, _, _) => {
-    case CuteParamsKey => CuteParams.CUTE_1Tops_64SCP
+    case CuteParamsKey => CuteParams.CUTE_1Tops_128SCP
   })
 }
 
@@ -112,7 +112,7 @@ class AccMemoryTransposeSpec extends AnyFlatSpec with ChiselScalatestTester {
   private val resultBytes = 4
   private val bankCount = 4
   private val entryBytes = 16
-  private val entriesPerRowGroup = 16
+  private val entriesPerRowGroup = CuteParams.CUTE_1Tops_128SCP.Tensor_MN / bankCount
   private val sourceRows = 8
   private val sourceColumns = 32
   private val beatsPerRow = sourceColumns * resultBytes / responseBytes
@@ -203,7 +203,7 @@ class AccMemoryTransposeSpec extends AnyFlatSpec with ChiselScalatestTester {
               val entry = dut.io.bankAddr(bank)(slot).bits.peek().litValue.toInt
               val data = dut.io.data(bank)(slot).bits.peek().litValue
               val mask = dut.io.byteMask(bank)(slot).bits.peek().litValue
-              assert(entry >= 0 && entry < 256, s"bank $bank wrote out-of-range entry $entry")
+              assert(entry >= 0 && entry < entriesPerRowGroup * entriesPerRowGroup, s"bank $bank wrote out-of-range entry $entry")
               assert(mask.bitCount == resultBytes,
                 s"bank $bank entry $entry expected a $resultBytes-byte write, got mask 0x${mask.toString(16)}")
               for (byteOffset <- 0 until entryBytes if ((mask >> byteOffset) & 1) != 0) {

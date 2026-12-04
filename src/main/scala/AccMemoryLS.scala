@@ -790,6 +790,27 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     }
 
 
+    override protected def storeSourceId(memory: LocalMMUIO, lane: UInt, serial: UInt): UInt =
+        memory.ConherentRequsetSourceID.bits
+
+    override protected def sendStoreLines(output: StoreOutput): Unit = {
+        import output._
+        val banks = AccMatrixRegNBanks
+        val groups = Module(new Queue(Vec(banks, UInt(outsideDataWidth.W)), 2))
+        groups.io.enq.valid := enqueue.head
+        groups.io.enq.bits := payload
+        assert(!groups.io.enq.valid || groups.io.enq.ready)
+        space.foreach(_ := (groups.io.count +& groups.io.enq.valid < 2.U))
+        val lane = RegInit(0.U((log2Ceil(banks) max 1).W))
+        val sendRow = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+        val sendBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+        val last = lane === (banks - 1).U || sendRow + lane === rows - 1.U
+        request(0, lane, groups.io.deq.bits(lane), groups.io.deq.valid, sendRow + lane, sendBeat, sentCount)
+        groups.io.deq.ready := memory.Request(0).fire && last
+        when(init) { lane := 0.U }.elsewhen(memory.Request(0).fire) { lane := Mux(last, 0.U, lane + 1.U) }
+        advance(groups.io.deq.fire, sendRow, sendBeat, 0)
+    }
+
     val storeDone = driveAccStore(
         true, memorystore_state === s_store_init, memorystore_state === s_store_working,
         IsStoreTranspose, StoreMatrixRegTensor_M, StoreMatrixRegTensor_N, StoreTensorBlockBaseAddr,
@@ -807,6 +828,14 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 // Numeric ordinary stores read each bank independently. Transpose stores read
 // all banks together so their responses can form the columns of a block pair.
 trait AccStorePath { this: CuteModule =>
+    protected final class StoreOutput(
+        val memory: LocalMMUIO, val working: Bool, val init: Bool, val rows: UInt, val countWidth: Int,
+        val payload: Vec[UInt], val enqueue: Vec[Bool], val space: Vec[Bool], val sentCount: UInt,
+        val request: (Int, UInt, UInt, Bool, UInt, UInt, UInt) => Unit,
+        val advance: (Bool, UInt, UInt, Int) => Unit
+    )
+    protected def sendStoreLines(output: StoreOutput): Unit
+    protected def storeSourceId(memory: LocalMMUIO, lane: UInt, serial: UInt): UInt
     protected def driveAccStore(
         legacy: Boolean,
         init: Bool,
@@ -935,50 +964,15 @@ trait AccStorePath { this: CuteModule =>
             req.bits.RequestConherent := coherent
             req.bits.RequestType_isWrite := true.B
             req.bits.UseAllocatedSourceID := legacy.B
-            req.bits.RequestSourceID := (if (legacy) memory.ConherentRequsetSourceID.bits else
-                Cat(false.B, lane, serial(log2Ceil(AccMatrixRegBankNEntries) - 1, 0)))
+            req.bits.RequestSourceID := storeSourceId(memory, lane, serial)
             req.bits.RequestData := data
             req.bits.RequestMask := Fill(MMUMaskWidth, true.B)
             req.bits.IsTranspose := false.B
             req.bits.MatrixPrefetchTag.foreach(_ := 0.U)
             req.bits.MatrixTraceTag.zip(trace).foreach { case (to, from) => to := from }
         }
-        if (legacy) {
-            val groups = Module(new Queue(Vec(banks, UInt(outsideDataWidth.W)), 2))
-            groups.io.enq.valid := enqueue.head
-            groups.io.enq.bits := payload
-            assert(!groups.io.enq.valid || groups.io.enq.ready)
-            space.foreach(_ := (groups.io.count +& groups.io.enq.valid < 2.U))
-            val lane = RegInit(0.U((log2Ceil(banks) max 1).W))
-            val sendRow = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-            val sendBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-            val last = lane === (banks - 1).U || sendRow + lane === rows - 1.U
-            request(0, lane, groups.io.deq.bits(lane), groups.io.deq.valid, sendRow + lane, sendBeat, sentCount)
-            groups.io.deq.ready := memory.Request(0).fire && last
-            when(init) { lane := 0.U }.elsewhen(memory.Request(0).fire) { lane := Mux(last, 0.U, lane + 1.U) }
-            advance(groups.io.deq.fire, sendRow, sendBeat, 0)
-        } else {
-            for (lane <- 0 until banks) {
-                val q = Module(new Queue(UInt(outsideDataWidth.W), 4)).suggestName(s"storeLane${lane}Queue")
-                q.io.enq.valid := enqueue(lane)
-                q.io.enq.bits := payload(lane)
-                assert(!q.io.enq.valid || q.io.enq.ready)
-                val row = RegInit(lane.U(MatrixRegMaxTensorDimBitSize.W))
-                val colBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-                val issued = RegInit(0.U(countWidth.W))
-                request(lane, lane.U((log2Ceil(banks) max 1).W), q.io.deq.bits, q.io.deq.valid, row, colBeat, issued)
-                q.io.deq.ready := working && memory.Request(lane).ready
-                advance(q.io.deq.fire, row, colBeat, lane)
-                when(init) { issued := 0.U }.elsewhen(q.io.deq.fire) { issued := issued + 1.U }
-                if (!AccStorer0DirectAckCountMode) {
-                    val retired = RegInit(0.U(countWidth.W))
-                    when(init) { retired := 0.U }.elsewhen(memory.Response(lane).fire) { retired := retired + 1.U }
-                    assert(retired <= issued, "Unexpected routed ACC store acknowledgement")
-                }
-                // Reserve space for the synchronous read returning in this cycle.
-                space(lane) := (q.io.count +& q.io.enq.valid) < 4.U
-            }
-        }
+        sendStoreLines(new StoreOutput(memory, working, init, rows, countWidth, payload, enqueue, space,
+            sentCount, request, advance))
         val responses = if (legacy) memory.Response.take(1) else memory.Response.toSeq
         responses.foreach(_.ready := working)
         when(init) {

@@ -24,18 +24,6 @@ class LegacyLoaderPairWriteSpec extends AnyFlatSpec with ChiselScalatestTester {
     }
   }
 
-  private def expectABPair(io: TrLoadMatrixRegIO, data: BigInt, rowBits: Int): Unit = {
-    val rowMask = (BigInt(1) << rowBits) - 1
-    for (lane <- 0 until WriteLanes) {
-      val write = io.WriteRequest(0)(lane)
-      write.BankAddr.valid.expect(true.B)
-      write.BankAddr.bits.expect(lane.U)
-      write.Data.valid.expect(true.B)
-      write.Data.bits.expect(((data >> (lane * rowBits)) & rowMask).U)
-      write.NibbleMask.valid.expect(true.B)
-    }
-  }
-
   private def clearCMatrixPort(io: AccMemoryMatrixRegIO, banks: Int): Unit = {
     io.LoadReadWriteResponse.poke(4.U)
     io.StoreReadWriteResponse.poke(0.U)
@@ -54,101 +42,6 @@ class LegacyLoaderPairWriteSpec extends AnyFlatSpec with ChiselScalatestTester {
       write.Data.valid.expect(true.B)
       write.Data.bits.expect(((data >> (lane * rowBits)) & rowMask).U)
       write.ByteMask.valid.expect(true.B)
-    }
-  }
-
-  it should "drain one A response into two consecutive rows in one cycle" in {
-    implicit val p: Parameters = parameters
-    test(new TrLoader0Legacy).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-      clearLocalMmu(dut.io.LocalMMUIO, dut.TrMatrixRegNBanks)
-      dut.io.DebugInfo.DebugTimeStampe.poke(0.U)
-      dut.io.ConfigInfo.Tensor.baseVaddr.poke(0.U)
-      dut.io.ConfigInfo.Tensor.stride.poke(0.U)
-      dut.io.ConfigInfo.Tensor.widths.poke(Bundles.MSew.e8)
-      dut.io.ConfigInfo.Tensor.HasTail.poke(false.B)
-      dut.io.ConfigInfo.Tensor.TailByteMask.poke(0.U)
-      dut.io.ConfigInfo.Tensor.K_Beat_Count.poke(0.U)
-      dut.io.ConfigInfo.LoadTaskInfo.Is_ZeroLoad.poke(false.B)
-      dut.io.ConfigInfo.LoadTaskInfo.Is_RepeatRowLoad.poke(false.B)
-      dut.io.ConfigInfo.LoadTaskInfo.Is_FullLoad.poke(false.B)
-      dut.io.ConfigInfo.MatrixRegTensor_M.poke(0.U)
-      dut.io.ConfigInfo.MatrixRegTensor_K.poke(0.U)
-      dut.io.ConfigInfo.MatrixRegId.poke(0.U)
-      dut.io.ConfigInfo.Conherent.poke(false.B)
-      dut.io.ConfigInfo.Is_Transpose.poke(false.B)
-      dut.io.ConfigInfo.MicroTaskValid.poke(false.B)
-      dut.io.ConfigInfo.MicroTaskEndReady.poke(true.B)
-      dut.reset.poke(true.B)
-      dut.clock.step(2)
-      dut.reset.poke(false.B)
-
-      dut.io.ConfigInfo.LoadTaskInfo.Is_FullLoad.poke(true.B)
-      dut.io.ConfigInfo.MatrixRegTensor_M.poke(1.U)
-      dut.io.ConfigInfo.MatrixRegTensor_K.poke(1.U)
-      dut.io.ConfigInfo.Tensor.K_Beat_Count.poke(1.U)
-      dut.io.ConfigInfo.Tensor.stride.poke(64.U)
-      dut.io.ConfigInfo.MicroTaskValid.poke(true.B)
-      dut.clock.step()
-      dut.io.ConfigInfo.MicroTaskValid.poke(false.B)
-      dut.clock.step()
-
-      dut.io.LocalMMUIO.Request(0).valid.expect(true.B)
-      val sourceId = dut.io.LocalMMUIO.Request(0).bits.RequestSourceID.peek().litValue
-      val data = BigInt("a5" * dut.outsideDataWidthByte, 16)
-      dut.io.LocalMMUIO.Response(0).valid.poke(true.B)
-      dut.io.LocalMMUIO.Response(0).bits.ReseponseSourceID.poke(sourceId.U)
-      dut.io.LocalMMUIO.Response(0).bits.ReseponseData.poke(data.U)
-      dut.io.LocalMMUIO.Response(0).ready.expect(true.B)
-      dut.clock.step()
-      dut.io.LocalMMUIO.Response(0).valid.poke(false.B)
-
-      expectABPair(dut.io.ToMatrixRegIO, data, dut.TrMatrixRegEntryBitSize)
-      dut.clock.step()
-      dut.io.ToMatrixRegIO.WriteRequest(0).foreach(_.BankAddr.valid.expect(false.B))
-    }
-  }
-
-  it should "drain one B response into two consecutive rows in one cycle" in {
-    implicit val p: Parameters = parameters
-    test(new TrLoader1Legacy).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-      clearLocalMmu(dut.io.LocalMMUIO, dut.TrMatrixRegNBanks)
-      dut.io.DebugInfo.DebugTimeStampe.poke(0.U)
-      dut.io.ConfigInfo.Tensor.baseVaddr.poke(0.U)
-      dut.io.ConfigInfo.Tensor.baseVaddr.poke(0.U)
-      dut.io.ConfigInfo.Tensor.stride.poke(64.U)
-      dut.io.ConfigInfo.Tensor.widths.poke(Bundles.MSew.e8)
-      dut.io.ConfigInfo.Tensor.HasTail.poke(false.B)
-      dut.io.ConfigInfo.Tensor.TailByteMask.poke(0.U)
-      dut.io.ConfigInfo.Tensor.K_Beat_Count.poke(1.U)
-      dut.io.ConfigInfo.MatrixRegTensor_M.poke(1.U)
-      dut.io.ConfigInfo.MatrixRegTensor_K.poke(1.U)
-      dut.io.ConfigInfo.MatrixRegId.poke(0.U)
-      dut.io.ConfigInfo.Conherent.poke(false.B)
-      dut.io.ConfigInfo.Is_Transpose.poke(false.B)
-      dut.io.ConfigInfo.MicroTaskValid.poke(false.B)
-      dut.io.ConfigInfo.MicroTaskEndReady.poke(true.B)
-      dut.reset.poke(true.B)
-      dut.clock.step(2)
-      dut.reset.poke(false.B)
-
-      dut.io.ConfigInfo.MicroTaskValid.poke(true.B)
-      dut.clock.step()
-      dut.io.ConfigInfo.MicroTaskValid.poke(false.B)
-      dut.clock.step()
-
-      dut.io.LocalMMUIO.Request(0).valid.expect(true.B)
-      val sourceId = dut.io.LocalMMUIO.Request(0).bits.RequestSourceID.peek().litValue
-      val data = BigInt("5a" * dut.outsideDataWidthByte, 16)
-      dut.io.LocalMMUIO.Response(0).valid.poke(true.B)
-      dut.io.LocalMMUIO.Response(0).bits.ReseponseSourceID.poke(sourceId.U)
-      dut.io.LocalMMUIO.Response(0).bits.ReseponseData.poke(data.U)
-      dut.io.LocalMMUIO.Response(0).ready.expect(true.B)
-      dut.clock.step()
-      dut.io.LocalMMUIO.Response(0).valid.poke(false.B)
-
-      expectABPair(dut.io.ToMatrixRegIO, data, dut.TrMatrixRegEntryBitSize)
-      dut.clock.step()
-      dut.io.ToMatrixRegIO.WriteRequest(0).foreach(_.BankAddr.valid.expect(false.B))
     }
   }
 

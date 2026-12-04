@@ -11,22 +11,22 @@ import scala.collection.mutable
 import scala.util.Random
 import utility.{ChiselDB, Constantin}
 
-/** TaskController + both unmodified normal paths + trLoader0 transpose trait +
-  * production response bridges. No CPU, cache, FPE, or full-core build.
-  */
+/** Observe physical write commits from the production TC, loaders and write routers. */
 class TransposeLoaderIntegrationHarness(implicit p: Parameters) extends CuteModule {
+  private val layout = new TrXorLayout(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte)
   val io = IO(new Bundle {
     val command = Flipped(Decoupled(new Bundles.AmuLsuIO))
     val memory = Flipped(Vec(2, new LocalMMUIO))
-    val target = Flipped(Vec(2, new TrLoadMatrixRegIO))
+    val target = Output(Vec(2, Vec(layout.banks, Valid(new TrPhysicalWord(layout.depth)))))
+    val allowWrite = Input(Bool())
     val targetId = Output(Vec(2, UInt(TrMatrixRegIdWidth.W)))
     val blockLoader1 = Input(Bool())
     val dispatch = Output(Vec(2, Bool()))
     val completed = Output(Vec(2, Bool()))
   })
   val tc = Module(new TaskController)
-  val a = Module(new TrLoader0Wrapper)
-  val b = Module(new TrLoader1Wrapper)
+  val a = Module(TrLoaderBackend(0, TrLoader0UseLegacyLoader))
+  val b = Module(TrLoaderBackend(1, TrLoader1UseLegacyLoader))
   for (store <- Seq(tc.io.trStorer0)) {
     store.command.ready := false.B
     store.done.valid := false.B
@@ -60,10 +60,12 @@ class TransposeLoaderIntegrationHarness(implicit p: Parameters) extends CuteModu
   b.io.ConfigInfo <> tc.io.trLoader1Config
   tc.io.trLoader1Config.MicroTaskReady := b.io.ConfigInfo.MicroTaskReady && !io.blockLoader1
   b.io.ConfigInfo.MicroTaskValid := tc.io.trLoader1Config.MicroTaskValid && !io.blockLoader1
-  a.io.DebugInfo := 0.U.asTypeOf(a.io.DebugInfo)
-  b.io.DebugInfo := 0.U.asTypeOf(b.io.DebugInfo)
-  io.target(0) <> a.io.ToMatrixRegIO
-  io.target(1) <> b.io.ToMatrixRegIO
+  for ((loader, i) <- Seq(a, b).zipWithIndex) {
+    val router = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, loader.io.lines.length))
+    router.io.enable := io.allowWrite
+    router.io.heads <> loader.io.lines
+    io.target(i) := router.io.writes
+  }
   io.targetId(0) := a.io.MatrixRegId
   io.targetId(1) := b.io.MatrixRegId
   io.dispatch(0) := a.io.ConfigInfo.MicroTaskValid && a.io.ConfigInfo.MicroTaskReady
@@ -100,7 +102,7 @@ class TransposeLoaderIntegrationHarness(implicit p: Parameters) extends CuteModu
 }
 
 class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester {
-  behavior of "shared trLoader0 transpose integration"
+  behavior of "TR line load integration"
   for (banks <- Seq(4, 8); mode <- Seq("L", "1", "2", "4", "8") if mode != "8" || banks == 8) {
     it should s"run mlat/mlbt and preserve ordinary A/B loads for $banks banks mode $mode" in {
       ChiselDB.init(false)
@@ -147,7 +149,12 @@ class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTes
               val dest = (if (trans) r else c) * nibbles + i
               val src = c * nibbles + i
               val element = (value(r, src / 2) >> (4 * (src % 2))) & 15
-              ((destRow % banks, (destRow / banks) * 2 + dest / 64, dest % 64), element)
+              // The independent oracle tiles eight rows by four bytes per word.
+              val physicalBanks = 16 max (dut.Matrix_MN * dut.ReduceWidthByte / 32)
+              val stripe = destRow / 8
+              val bank = Integer.reverse(stripe) >>> (32 - Integer.numberOfTrailingZeros(physicalBanks))
+              val address = (stripe / (physicalBanks / 16)) * (dut.Tensor_K / 64) + dest / 128
+              ((bank ^ ((dest / 8) % 16), address, 8 * (destRow % 8) + dest % 8), element)
             }).toMap
             val got = mutable.Map.empty[(Int, Int, Int), Int]
             val pending = Array.fill(2)(mutable.ArrayBuffer.empty[Response])
@@ -171,6 +178,7 @@ class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTes
             // destination shape (source column, source row). B reverses it.
             cmd.widths.poke((if (lg == 3) 7 else lg).U)
             while (!completed && cycle < 4000) {
+              dut.io.allowWrite.poke((rng.nextInt(4) != 0).B)
               dut.io.command.valid.poke((!sent).B)
               for (h <- 0 until 2) {
                 dut.io.memory(h).ConherentRequsetSourceID.bits.poke(ids(h).U)
@@ -211,21 +219,17 @@ class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTes
                   }
                   if (offered(h)(lane).nonEmpty && dut.io.memory(h).Response(lane).ready.peek().litToBoolean)
                     offered(h)(lane) = None
-                  val target = dut.io.target(h)
-                  for (port <- 0 until 2) {
-                    val write = target.WriteRequest(lane)(port)
-                    if (write.BankAddr.valid.peek().litToBoolean) {
-                      assert(h == host)
-                      dut.io.targetId(h).expect(reg.U)
-                      val address = write.BankAddr.bits.peek().litValue.toInt
-                      val mask = write.NibbleMask.bits.peek().litValue
-                      val data = write.Data.bits.peek().litValue
-                      for (by <- 0 until 64 if mask.testBit(by)) {
-                        val key = (lane, address, by)
-                        assert(!got.contains(key), s"duplicate byte $key")
-                        got(key) = ((data >> (4 * by)) & 15).toInt
-                      }
-                    }
+                }
+                for ((write, bank) <- dut.io.target(h).zipWithIndex if write.valid.peek().litToBoolean) {
+                  assert(h == host)
+                  dut.io.targetId(h).expect(reg.U)
+                  val address = write.bits.address.peek().litValue.toInt
+                  val mask = write.bits.mask.peek().litValue
+                  val data = write.bits.data.peek().litValue
+                  for (n <- 0 until 64 if mask.testBit(n)) {
+                    val key = (bank, address, n)
+                    assert(!got.contains(key), s"duplicate nibble $key")
+                    got(key) = ((data >> (4 * n)) & 15).toInt
                   }
                 }
               }
@@ -250,6 +254,7 @@ class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTes
     test(new TransposeLoaderIntegrationHarness()(TransposeTestParams(8, "8")))
       .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         dut.io.blockLoader1.poke(false.B)
+        dut.io.allowWrite.poke(true.B)
         // The first two destinations share trLoader0; the third can issue on trLoader1
         // while trLoader0's first task is waiting for responses.
         case class Task(isB: Boolean, trans: Boolean, reg: Int, base: Int)
@@ -309,12 +314,10 @@ class TransposeLoaderIntegrationSpec extends AnyFlatSpec with ChiselScalatestTes
                 assert((h == 0 && addr >= 0x1000 && addr < 0x3000) || (h == 1 && addr >= 0x3000))
                 pending(h).enqueue(Resp(req.bits.RequestSourceID.peek().litValue, addr))
               }
-              for (port <- 0 until 2) {
-                if (dut.io.target(h).WriteRequest(lane)(port).BankAddr.valid.peek().litToBoolean) {
-                  val id = dut.io.targetId(h).peek().litValue.toInt
-                  assert(if (h == 0) id == finishes(0) else id == 2)
-                }
-              }
+            }
+            for (word <- dut.io.target(h) if word.valid.peek().litToBoolean) {
+              val id = dut.io.targetId(h).peek().litValue.toInt
+              assert(if (h == 0) id == finishes(0) else id == 2)
             }
           }
           if (cycle == 29) {
@@ -663,4 +666,104 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
     }
   }
 
+}
+
+class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
+  for ((lanes, legacy) <- Seq((1, true), (2, false), (8, false))) {
+    it should s"stream $lanes-lane stores (legacy=$legacy) and wait for the final ACK" in {
+      implicit val p: Parameters = new org.chipsalliance.cde.config.Config((_, _, _) => {
+        case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
+          Tensor_MN = 128, Tensor_K = 128, EnableDifftest = false, Debug = CuteDebugParams.NoDebug)
+      })
+      test(if (legacy) new TrStorerLegacy else new MultiChannelTrStorer(lanes, "test")).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+        val io = dut.io
+        io.command.valid.poke(false.B)
+        io.done.ready.poke(false.B)
+        io.read.ready.poke(false.B)
+        io.result.valid.poke(false.B)
+        io.memory.Request.foreach(_.ready.poke(false.B))
+        io.memory.Response.foreach(_.valid.poke(false.B))
+        dut.reset.poke(true.B); dut.clock.step(2); dut.reset.poke(false.B)
+        for ((n, sew) <- Seq(1 -> 7, 2 -> 0, 4 -> 1, 8 -> 2); trans <- Seq(false, true)) {
+          val rows = if (trans) 128 else 11
+          val cols = if (trans) 11 else 256 / n
+          val outer = if (trans) cols else rows
+          val bytes = (if (trans) rows else cols) * n / 2
+          val groups = for (r <- 0 until outer by lanes; off <- 0 until bytes by 64)
+            yield (r, off)
+          val stride = 640
+          val base = 0x2000
+          val cmd = io.command.bits
+          cmd.rows.poke(rows.U); cmd.columns.poke(cols.U); cmd.widths.poke(sew.U)
+          cmd.transpose.poke(trans.B); cmd.stride.poke(stride.U); cmd.base.poke(base.U)
+          cmd.regId.poke(1.U); io.command.valid.poke(true.B); io.command.ready.expect(true.B)
+          dut.clock.step(); io.command.valid.poke(false.B)
+          val pending = scala.collection.mutable.Queue.empty[(Int, Int)]
+          val addresses = scala.collection.mutable.Set.empty[Int]
+          val ids = scala.collection.mutable.Set.empty[Int]
+          var g = 0
+          var outstanding = 0
+          var cycle = 0
+          val total = outer * bytes / 64
+          def payload(address: Int): BigInt = (BigInt(address) << 472) | (address ^ 0x154)
+          while (addresses.size < total) {
+            io.done.valid.expect(false.B)
+            io.read.ready.poke((cycle % 7 != 4).B)
+            io.result.valid.poke(pending.nonEmpty.B)
+            for (i <- 0 until lanes) {
+              val (r, off) = pending.headOption.getOrElse((outer, 0))
+              val slot = io.result.bits(i)
+              slot.valid.poke((r + i < outer).B)
+              slot.bits.poke(payload(base + (r+i)*stride + off).U)
+            }
+            for ((port, i) <- io.memory.Request.zipWithIndex) {
+              port.ready.poke(((cycle+i) % 5 != 1 && cycle % 13 != 3).B)
+            }
+            if (io.result.valid.peek().litToBoolean && io.result.ready.peek().litToBoolean) pending.dequeue()
+            if (io.read.valid.peek().litToBoolean && io.read.ready.peek().litToBoolean) {
+              assert(g < groups.size)
+              val (r, off) = groups(g)
+              for ((port, i) <- io.read.bits.zipWithIndex) {
+                port.valid.expect((r+i < outer).B)
+                if (r+i < outer) {
+                  port.bits.row.expect((if (trans) off*2/n else r+i).U)
+                  port.bits.column.expect((if (trans) (r+i)*n else off*2).U)
+                  port.bits.transpose.expect(trans.B); port.bits.sew.expect(sew.U)
+                }
+              }
+              pending.enqueue((r,off)); g += 1
+            }
+            for ((req, i) <- io.memory.Request.zipWithIndex if req.valid.peek().litToBoolean) {
+              assert(i < lanes)
+              val address = req.bits.RequestAddr.peek().litValue.toInt
+              assert(address >= base && (address-base)/stride < outer && (address-base)%stride < bytes)
+              assert((address % 64) == 0)
+              req.bits.RequestData.expect(payload(address).U)
+              req.bits.RequestType_isWrite.expect(true.B)
+              req.bits.RequestConherent.expect(true.B)
+              if (req.ready.peek().litToBoolean) {
+                assert(addresses.add(address)); assert(ids.add(req.bits.RequestSourceID.peek().litValue.toInt))
+                outstanding += 1
+              }
+            }
+            dut.clock.step(); cycle += 1; assert(cycle < 500)
+          }
+          assert(g == groups.size && pending.isEmpty && outstanding == total)
+          io.result.valid.poke(false.B)
+          dut.clock.step(3); io.done.valid.expect(false.B)
+          while (outstanding > 0) {
+            val count = if (legacy) 1 else outstanding min io.memory.Response.length
+            for ((ack, i) <- io.memory.Response.zipWithIndex) {
+              val active = if (legacy) i == 0 else i >= io.memory.Response.length - count
+              ack.valid.poke(active.B); ack.ready.expect((!legacy || i == 0).B)
+            }
+            io.done.valid.expect(false.B); dut.clock.step(); outstanding -= count
+          }
+          io.memory.Response.foreach(_.valid.poke(false.B))
+          dut.clock.step(); io.done.valid.expect(true.B)
+          io.done.ready.poke(true.B); dut.clock.step(); io.done.ready.poke(false.B)
+        }
+      }
+    }
+  }
 }

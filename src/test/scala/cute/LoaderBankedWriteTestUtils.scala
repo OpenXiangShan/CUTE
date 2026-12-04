@@ -15,29 +15,6 @@ object LoaderBankedWriteTestUtils {
     )
   })
 
-  def clearABLoader(dut: TrMatrixReg)(implicit p: Parameters): Unit = {
-    dut.io.MatrixRegIO.FromMemoryLoader.active.poke(false.B)
-    for {
-      bank <- 0 until dut.TrMatrixRegNBanks
-      lane <- 0 until WriteLanes
-    } {
-      val write = dut.io.MatrixRegIO.FromMemoryLoader.WriteRequest(bank)(lane)
-      write.BankAddr.valid.poke(false.B)
-      write.BankAddr.bits.poke(0.U)
-      write.Data.valid.poke(false.B)
-      write.Data.bits.poke(0.U)
-      write.NibbleMask.valid.poke(false.B)
-      write.NibbleMask.bits.poke(0.U)
-    }
-  }
-
-  def clearABRead(dut: TrMatrixReg)(implicit p: Parameters): Unit = {
-    dut.io.MatrixRegIO.FromDataController.BankAddr.valid.poke(false.B)
-    dut.io.MatrixRegIO.FromDataController.BankAddr.bits.foreach(_.poke(0.U))
-    dut.io.MatrixRegIO.FromStore.BankAddr.valid.poke(false.B)
-    dut.io.MatrixRegIO.FromStore.BankAddr.bits.foreach(_.foreach(_.poke(0.U)))
-  }
-
   def clearCInputs(dut: AccMatrixReg)(implicit p: Parameters): Unit = {
     val io = dut.io.MatrixRegIO
     io.FromDataController.ReadWriteRequest.poke(0.U)

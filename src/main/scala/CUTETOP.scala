@@ -51,71 +51,6 @@ class TrMatrixRegReadPortRouter(implicit p: Parameters) extends CuteModule {
     }
 }
 
-class TrLoader0Wrapper(contextName: String = "trLoader0")(implicit p: Parameters)
-    extends CuteModule with HasTransposeLoadEngine {
-    private val nameContext = VerilogNameHelper.sanitize(contextName)
-    override def desiredName: String = s"${nameContext}Wrapper_${if (TrLoader0UseLegacyLoader) "Legacy" else "Multi"}"
-
-    val io = IO(new Bundle {
-        val ToMatrixRegIO = Flipped(new TrLoadMatrixRegIO)
-        val ConfigInfo = Flipped(new TrLoadTaskConfigIO)
-        val LocalMMUIO = Flipped(new LocalMMUIO)
-        val DebugInfo = Input(new DebugInfoIO)
-        val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
-        val perfProbe = Output(new TrLoadPerfProbe)
-    })
-
-    if (!TrLoader0UseLegacyLoader) {
-        val inner = Module(new MultiChannelTrLoader("trLoader0", nameContext, emitDifftest = false))
-            .suggestName(s"${nameContext}_multi_loader")
-        connectTransposeLoadEngine(io.ConfigInfo, io.LocalMMUIO, io.ToMatrixRegIO, io.MatrixRegId,
-          inner.io.ConfigInfo, inner.io.LocalMMUIO, inner.io.ToMatrixRegIO, inner.io.MatrixRegId,
-          legacy = false, diffIndex = 0)
-        inner.io.DebugInfo <> io.DebugInfo
-        io.perfProbe := inner.io.perfProbe
-    } else {
-        val inner = Module(new TrLoader0Legacy(emitDifftest = false)).suggestName(s"${nameContext}_legacy_loader")
-        connectTransposeLoadEngine(io.ConfigInfo, io.LocalMMUIO, io.ToMatrixRegIO, io.MatrixRegId,
-          inner.io.ConfigInfo, inner.io.LocalMMUIO, inner.io.ToMatrixRegIO, inner.io.MatrixRegId,
-          legacy = true, diffIndex = 0)
-        inner.io.DebugInfo <> io.DebugInfo
-        io.perfProbe := 0.U.asTypeOf(new TrLoadPerfProbe)
-    }
-}
-
-class TrLoader1Wrapper(contextName: String = "trLoader1")(implicit p: Parameters) extends CuteModule {
-    private val nameContext = VerilogNameHelper.sanitize(contextName)
-    override def desiredName: String = s"${nameContext}Wrapper_${if (TrLoader1UseLegacyLoader) "Legacy" else "Multi"}"
-
-    val io = IO(new Bundle {
-        val ToMatrixRegIO = Flipped(new TrLoadMatrixRegIO)
-        val ConfigInfo = Flipped(new TrLoadTaskConfigIO)
-        val LocalMMUIO = Flipped(new LocalMMUIO)
-        val DebugInfo = Input(new DebugInfoIO)
-        val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
-        val perfProbe = Output(new TrLoadPerfProbe)
-    })
-
-    if (!TrLoader1UseLegacyLoader) {
-        val inner = Module(new MultiChannelTrLoader("trLoader1", nameContext))
-            .suggestName(s"${nameContext}_multi_loader")
-        inner.io.ToMatrixRegIO <> io.ToMatrixRegIO
-        inner.io.ConfigInfo <> io.ConfigInfo
-        inner.io.LocalMMUIO <> io.LocalMMUIO
-        inner.io.DebugInfo <> io.DebugInfo
-        io.MatrixRegId := inner.io.MatrixRegId
-        io.perfProbe := inner.io.perfProbe
-    } else {
-        val inner = Module(new TrLoader1Legacy).suggestName(s"${nameContext}_legacy_loader")
-        inner.io.ToMatrixRegIO <> io.ToMatrixRegIO
-        inner.io.ConfigInfo <> io.ConfigInfo
-        inner.io.LocalMMUIO <> io.LocalMMUIO
-        inner.io.DebugInfo <> io.DebugInfo
-        io.MatrixRegId := inner.io.MatrixRegId
-        io.perfProbe := 0.U.asTypeOf(new TrLoadPerfProbe)
-    }
-}
-
 class AccMemoryWrapper(contextName: String = "accMemory")(implicit p: Parameters) extends CuteModule {
     private val nameContext = VerilogNameHelper.sanitize(contextName)
     override def desiredName: String = s"${nameContext}Wrapper_${if (AccLoader0UseLegacyLoader) "Legacy" else "Multi"}"
@@ -154,11 +89,16 @@ class AccMemoryWrapper(contextName: String = "accMemory")(implicit p: Parameters
     }
 }
 
+private[cute] object TrLoaderBackend {
+    def apply(unit: Int, legacy: Boolean)(implicit p: Parameters): TrLineLoader =
+        if (legacy) new TrLoaderLegacy(unit) else new MultiChannelTrLoader(unit)
+}
+
 class TrStorer0Wrapper(contextName: String = "trStorer0")(implicit p: Parameters) extends CuteModule {
     private val nameContext = VerilogNameHelper.sanitize(contextName)
     override def desiredName: String = s"${nameContext}Wrapper_${if (TrStorer0UseLegacyLoader) "Legacy" else "Multi"}"
 
-    val io = IO(new TrStoreIO)
+    val io = IO(new TrStoreIO(TrStorer0RequestChannelCount))
     if (TrStorer0UseLegacyLoader) {
         val inner = Module(new TrStorerLegacy).suggestName(s"${nameContext}_legacy_storer")
         io <> inner.io
@@ -440,11 +380,11 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     )
     val accMemoryContext = VerilogNameHelper.sanitize(s"AccMemory_${accLoader0BridgeContext}_${accStorer0BridgeContext}")
 
-    val TrMatrixRegs = Seq.tabulate(TrMatrixRegCount)(i => Module(new TrMatrixReg(i))).toVector
+    val TrMatrixRegs = Seq.tabulate(TrMatrixRegCount)(i => Module(new TrXorArray).suggestName(s"trReg_$i")).toVector
     val ADC = Module(new ADataController)
-    val trLoader0 = Module(new TrLoader0Wrapper(trLoader0BridgeContext)(outer.trLoader0Parameters)).suggestName(s"${trLoader0BridgeContext}_wrapper")
+    val trLoader0 = Module(TrLoaderBackend(0, TrLoader0UseLegacyLoader)(outer.trLoader0Parameters)).suggestName(s"${trLoader0BridgeContext}_wrapper")
     val BDC = Module(new BDataController)
-    val trLoader1 = Module(new TrLoader1Wrapper(trLoader1BridgeContext)(outer.trLoader1Parameters)).suggestName(s"${trLoader1BridgeContext}_wrapper")
+    val trLoader1 = Module(TrLoaderBackend(1, TrLoader1UseLegacyLoader)(outer.trLoader1Parameters)).suggestName(s"${trLoader1BridgeContext}_wrapper")
     val trStorer0 = Module(new TrStorer0Wrapper("trStorer0")).suggestName("trStorer0_wrapper")
 
     val AccMatrixRegs = Seq.tabulate(AccMatrixRegCount)(i => Module(new AccMatrixReg(i))).toVector
@@ -501,7 +441,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     // Default trLoader0 inputs.
     trLoader0.io.ConfigInfo <> TaskCtrl.io.trLoader0Config
-    trLoader0.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
     if (!TrLoader0UseLegacyLoader) {
         connectWithResponseBridge(
             trLoader0.io.LocalMMUIO,
@@ -544,7 +483,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     // Default trLoader1 inputs.
     trLoader1.io.ConfigInfo <> TaskCtrl.io.trLoader1Config
-    trLoader1.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
     if (!TrLoader1UseLegacyLoader) {
         connectWithResponseBridge(
             trLoader1.io.LocalMMUIO,
@@ -723,15 +661,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     // Assign default inputs for each MatrixReg.
     
     // TR MatrixReg
-    for (i <- 0 until TrMatrixRegCount){
-        // DataController requests.
-        TrMatrixRegs(i).io.MatrixRegIO.FromDataController.BankAddr.valid := false.B
-        TrMatrixRegs(i).io.MatrixRegIO.FromDataController.BankAddr.bits := 0.U.asTypeOf(TrMatrixRegs(i).io.MatrixRegIO.FromDataController.BankAddr.bits)
-        // Loader memory requests.
-        TrMatrixRegs(i).io.MatrixRegIO.FromMemoryLoader.WriteRequest :=
-            0.U.asTypeOf(TrMatrixRegs(i).io.MatrixRegIO.FromMemoryLoader.WriteRequest)
-    }
-
     if (cuteMatrixExtension.enableScalingFactor) {
         // AB Scale Regs
         (ASMRegs.get ++ BSMRegs.get).foreach { reg =>
@@ -808,44 +737,26 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         connectScaleLoaderToRegs(bsl.io.SpadId, bsl.io.ToMatrixRegIO, bsmRegs)
     }
 
-    def disableTrLoadPort(dest: TrLoadMatrixRegIO): Unit = {
-        for (b <- 0 until TrMatrixRegNBanks) {
-            for (lane <- 0 until 2) {
-                val write = dest.WriteRequest(b)(lane)
-                write.BankAddr.valid := false.B
-                write.BankAddr.bits := DontCare
-                write.Data.valid := false.B
-                write.Data.bits := DontCare
-                write.NibbleMask.valid := false.B
-                write.NibbleMask.bits := Fill(2 * TrMatrixRegEntryByteSize, true.B)
-            }
-        }
+    // Each FU has one permutation network, shared across its four possible TRs.
+    val trLoaders = Seq(trLoader0, trLoader1)
+    val writeRouters = trLoaders.zipWithIndex.map { case (loader, unit) =>
+        val lanes = loader.io.lines.length
+        val w = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, lanes,
+            canTranspose = unit == 0, bankedInputs = lanes == 8))
+        w.io.heads <> loader.io.lines
+        w.io.enable := true.B
+        w
     }
-
-    def copyTrLoadPort(dest: TrLoadMatrixRegIO, src: TrLoadMatrixRegIO): Unit = {
-        for (b <- 0 until TrMatrixRegNBanks) {
-            for (lane <- 0 until 2) {
-                dest.WriteRequest(b)(lane) := src.WriteRequest(b)(lane)
-            }
+    for ((register, i) <- TrMatrixRegs.zipWithIndex) {
+        val hits = trLoaders.zip(writeRouters).map { case (l, w) =>
+            l.io.MatrixRegId === i.U && w.io.writes.map(_.valid).reduce(_ || _)
         }
-    }
-    
-    for (regIdx <- 0 until TrMatrixRegCount) {
-        val dest = TrMatrixRegs(regIdx).io.MatrixRegIO.FromMemoryLoader
-        val trLoader0Sel = trLoader0.io.MatrixRegId === regIdx.U
-        val trLoader1Sel = trLoader1.io.MatrixRegId === regIdx.U
-        val trLoader0Active = trLoader0.io.ToMatrixRegIO.active
-        val trLoader1Active = trLoader1.io.ToMatrixRegIO.active
-        dest.active := DontCare
-        when(trLoader0Sel && trLoader1Sel && trLoader0Active && trLoader1Active) {
-            assert(false.B, cf"[CUTETop] trLoader0 and trLoader1 choose the same TR MatrixReg($regIdx)")
-        }
-        when(trLoader0Sel && trLoader0Active) {
-            copyTrLoadPort(dest, trLoader0.io.ToMatrixRegIO)
-        }.elsewhen(trLoader1Sel && trLoader1Active) {
-            copyTrLoadPort(dest, trLoader1.io.ToMatrixRegIO)
-        }.otherwise {
-            disableTrLoadPort(dest)
+        assert(PopCount(hits) <= 1.U, "simultaneous TR loads must target different registers")
+        for ((dest, bank) <- register.io.write.zipWithIndex) {
+            val in = writeRouters.map(_.io.writes(bank))
+            dest.valid := hits.zip(in).map { case (hit, port) => hit && port.valid }.reduce(_ || _)
+            // The valid sideband protects the SRAM; inactive payloads need no zero gating.
+            dest.bits := Mux(hits.head, in.head.bits, in(1).bits)
         }
     }
 
@@ -857,18 +768,25 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         trReadRouter.io.regIds(c) := trReaderIds(c)
     }
     for (r <- 0 until TrMatrixRegCount) {
-        TrMatrixRegs(r).io.MatrixRegIO.FromDataController <> trReadRouter.io.registers(r)
+        TrMatrixRegs(r).io.compute <> trReadRouter.io.registers(r)
     }
 
-    val trStorePorts = TrMatrixRegs.map(_.io.MatrixRegIO.FromStore)
-    val trStoreSelect = VecInit((0 until TrMatrixRegCount).map(r => trStorer0.io.regId === r.U))
-    trStorer0.io.read.BankAddr.ready := trStorePorts.map(_.BankAddr.ready).reduce(_ || _)
-    trStorer0.io.read.Data.valid := trStorePorts.map(_.Data.valid).reduce(_ || _)
-    trStorer0.io.read.Data.bits := trStorePorts.map(_.Data.bits.asUInt).reduce(_ | _)
-        .asTypeOf(trStorer0.io.read.Data.bits)
-    for (r <- 0 until TrMatrixRegCount) {
-        trStorePorts(r).BankAddr.valid := trStoreSelect(r) && trStorer0.io.read.BankAddr.valid
-        trStorePorts(r).BankAddr.bits := trStorer0.io.read.BankAddr.bits
+    val storeReads = Module(new TrLineReadRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte,
+        TrStorer0RequestChannelCount))
+    storeReads.io.request <> trStorer0.io.read
+    storeReads.io.response <> trStorer0.io.result
+    val storeSelect = UIntToOH(trStorer0.io.regId, TrMatrixRegCount)
+    val storeOwner = RegEnable(storeSelect, storeReads.io.request.fire)
+    storeReads.io.words := Mux1H(storeOwner, TrMatrixRegs.map(_.io.result))
+    storeReads.io.enable := !Mux1H(storeSelect, TrMatrixRegs.map(_.io.write.map(_.valid).reduce(_ || _)))
+    for ((register, i) <- TrMatrixRegs.zipWithIndex) {
+        register.io.read := storeReads.io.reads
+        for ((port, request) <- register.io.read.zip(storeReads.io.reads)) {
+            port.valid := storeSelect(i) && request.valid
+        }
+        when (storeReads.io.request.valid && storeSelect(i)) {
+            assert(!register.io.compute.BankAddr.valid, "compute and store cannot own the same TR")
+        }
     }
 
     for (regIdx <- 0 until AccMatrixRegCount) {
