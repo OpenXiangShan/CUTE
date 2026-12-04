@@ -6,6 +6,11 @@ blank to evaluate the dispatch commit, or supply a full commit SHA reachable
 from CUTE `master`. The self-hosted runner publishes the evaluated SHA and
 measured values in the workflow run summary.
 
+Timing and area use `CUTEV2Top` as the synthesis top. The driver builds
+the standalone RTL file list via `make gen-test-top` and Design Compiler
+elaborates the CUTE core from that file list. Power uses `TestTop` with
+the site gate-level testbench.
+
 ## Self-hosted runner
 
 Register a Linux x64 runner with access to `OpenXiangShan/CUTE` and assign it
@@ -58,8 +63,9 @@ Provide these files in the profile directory.
   The power evaluation uses this file for synthesis and PrimeTime, and has a
   separate cache key from the black-box timing and area evaluation.
 - `constraints.tcl` adds the input and output constraints, uncertainty and
-  justified timing exceptions for `TestTop`. The driver creates the clock
-  from `clock_ns` and passes the synthesized SDC to PrimeTime.
+  justified timing exceptions for the selected top. The top is available
+  as `CUTE_EDA_TOP` for any port-specific constraints. The driver creates
+  the clock from `clock_ns` and passes the synthesized SDC to PrimeTime.
 - Timing and area runs skip behavioral SRAM generation. Design Compiler
   reads the generated RTL and one file of empty SRAM modules.
   Power runs require executable `prepare-rtl BUILD_DIR FILELIST`, which maps
