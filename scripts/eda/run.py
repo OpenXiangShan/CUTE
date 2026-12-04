@@ -184,7 +184,8 @@ def write_blackbox_filelist(checkout, filelist, results, env):
 
 
 def synthesize(checkout, difftest, profile_dir, netlist, results, env):
-    outputs = ("TestTop.syn.v", "TestTop.sdc", "report_qor.rpt", "report_setup.rpt", "report_hold.rpt", "report_area.rpt")
+    top = env["CUTE_EDA_TOP"]
+    outputs = (f"{top}.syn.v", f"{top}.sdc", "report_qor.rpt", "report_setup.rpt", "report_hold.rpt", "report_area.rpt")
     if netlist.exists():
         require_files(netlist, outputs)
         print("Reusing cached synthesis", flush=True)
@@ -201,7 +202,7 @@ def synthesize(checkout, difftest, profile_dir, netlist, results, env):
         if use_blackboxes:
             elaborate.append("MEM_GEN_SEP=true")
         run_command(elaborate, checkout, results / "elaborate.log", 3600, env)
-        require_files(checkout / "build", ("TestTop.sv", "filelist.f"))
+        require_files(checkout / "build", (f"{top}.sv", "filelist.f"))
         filelist = dc_work / "rtl.f"
         tool_env = eda_tool_env(env)
         if use_blackboxes:
@@ -281,10 +282,11 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
 
     if analysis == "power":
         require_tool("pt_shell")
+    top = "CUTEV2Top" if analysis == "timing" else "TestTop"
     sram_mode = "blackbox" if analysis == "timing" else "macro"
     env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
     env.update(
-        CUTE_EDA_CLOCK_NS=str(clock), CUTE_EDA_CORNER=profile["corner"],
+        CUTE_EDA_TOP=top, CUTE_EDA_CLOCK_NS=str(clock), CUTE_EDA_CORNER=profile["corner"],
         CUTE_EDA_LIBRARIES=str(profile_dir / "libraries.tcl"),
         CUTE_EDA_CONSTRAINTS=str(profile_dir / "constraints.tcl"),
         CUTE_EDA_SRAM_MODE=sram_mode,
@@ -313,7 +315,7 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
         if group_readable:
             make_group_readable(netlist)
     summary = {
-        "CUTE commit": revision, "Difftest commit": difftest_sha, "Top": "TestTop",
+        "CUTE commit": revision, "Difftest commit": difftest_sha, "Top": top,
         "Profile": profile["id"], "Tool and library bundle": profile["toolset_id"],
         "Clock period (ns)": clock, "Corner": profile["corner"],
         "SRAM implementation": (
