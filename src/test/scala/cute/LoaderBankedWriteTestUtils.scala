@@ -9,8 +9,8 @@ object LoaderBankedWriteTestUtils {
   val WriteLanes = 2
 
   def parameters: Parameters = new Config((_, _, _) => {
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      Debug = CuteDebugParams.NoDebug,
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(Debug = CuteDebugParams.NoDebug),
       EnableDifftest = false
     )
   })

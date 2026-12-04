@@ -10,6 +10,8 @@ import org.chipsalliance.cde.config._
 // Broadcast TR operands across the outer-product PE array and collect results for AccMatrixReg.
 // Broadcast the two input vectors over Matrix_M rows and Matrix_N columns, with Reduce_Width-bit elements.
 class MatrixTE(implicit p: Parameters) extends CuteModule{
+    require(ResultWidth == CuteFpeFormat.ResultWidth, s"MatrixTE requires ${CuteFpeFormat.ResultWidth}-bit ACC elements, got $ResultWidth")
+
     val io = IO(new Bundle{
         val VectorA = Flipped(DecoupledIO(UInt((ReduceWidth*Matrix_MN).W)))
         val VectorB = Flipped(DecoupledIO(UInt((ReduceWidth*Matrix_MN).W)))

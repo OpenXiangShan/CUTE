@@ -18,13 +18,14 @@ object LocalMMUSchedulerTestUtils {
         enablePerfDB = false,
         perfLevel = XSPerfLevel.NORMAL,
         perfDBHartID = 0)
-      case CuteParamsKey => CuteParams.baseParams.copy(
+      case CuteParamsKey => CuteParams(
+        profile = CuteProfile(
+          ReduceWidthByte = 32,
+          Matrix_MN = 8,
+          EnableOmegaInputQueue = queueEnabled
+        ).withChannels(loaderConfig),
         outsideDataWidth = 256,
-        ReduceWidthByte = 32,
-        Matrix_MN = 8,
-        L2NBanks = l2Banks,
-        LoaderBridgeChannelConfig = loaderConfig,
-        EnableOmegaInputQueue = queueEnabled
+        L2NBanks = l2Banks
       )
     })
 

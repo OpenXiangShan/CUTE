@@ -158,17 +158,17 @@ private[cute] object TestTopWithL2FirtoolOptions {
 
 object TestTopWithL2 extends App {
   val config = baseConfig(6).alterPartial({
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+        Debug = CuteDebugParams.NoDebug,
+        isa = MatrixIsaParams(
+          enableInt8Int32 = true, enableFp8Fp32 = true, enableFp8Fp16 = true,
+          enableFp8Bf16 = true, enableFp16Fp16 = true, enableFp16Fp32 = true,
+          enableBf16Fp32 = true
+        )
+      ).withChannels("A1BLCL1CS2"),
       L2NBanks = 8,
-      Debug = CuteDebugParams.NoDebug,
-      LoaderBridgeChannelConfig = "A1BLCL1CS2",
-      EnableDifftest = false,
-      v3config = Cutev3extParams(TaskCtrl_AutoClear = true),
-      MatrixExtension = MatrixIsaParams(
-        enableInt8Int32 = true, enableFp8Fp32 = true, enableFp8Fp16 = true,
-        enableFp8Bf16 = true, enableFp16Fp16 = true, enableFp16Fp32 = true,
-        enableBf16Fp32 = true
-      )
+      EnableDifftest = false
     )
     case L2ParamKey => L2Param(
       name = "L2_CUTE", ways = 8, sets = 64,

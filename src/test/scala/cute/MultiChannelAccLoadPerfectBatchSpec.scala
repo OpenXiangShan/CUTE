@@ -12,11 +12,11 @@ class MultiChannelAccLoadPerfectBatchSpec extends AnyFlatSpec with ChiselScalate
   behavior of "MultiChannelAccMemory perfect batches"
 
   private implicit val params: Parameters = new Config((_, _, _) => {
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      LoaderBridgeChannelConfig = "A8B8CL8CS8",
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(Debug = CuteDebugParams.NoDebug).withChannels("A8B8CL8CS8"),
       L2NBanks = 8,
-      Debug = CuteDebugParams.NoDebug,
-      EnableDifftest = false)
+      EnableDifftest = false
+    )
   })
 
   private def clearMmu(io: LocalMMUIO, banks: Int): Unit = {

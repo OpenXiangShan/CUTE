@@ -13,11 +13,13 @@ object ResponseChannelBridgeTestConfig {
       enablePerfDB = false,
       perfLevel = XSPerfLevel.NORMAL,
       perfDBHartID = 0)
-    case CuteParamsKey => CuteParams.baseParams.copy(
-      outsideDataWidth = 256,
-      ReduceWidthByte = 32,
-      Matrix_MN = 8,
-      EnableOmegaInputQueue = queueEnabled
+    case CuteParamsKey => CuteParams(
+      profile = CuteProfile(
+        ReduceWidthByte = 32,
+        Matrix_MN = 8,
+        EnableOmegaInputQueue = queueEnabled
+      ),
+      outsideDataWidth = 256
     )
   })
 }

@@ -13,7 +13,7 @@ class MultiChannelTrStorer(
     with TrStoreTransposeTarget with HasTransposeStoreEngine {
     require(Seq(1, 2, 4, 8).contains(requestChannelCount))
     require(TrMatrixRegNBanks % requestChannelCount == 0)
-    require(outsideDataWidthByte == 64)
+    require(outsideDataWidthByte == CuteProfile.BeatBytes)
     require(Set(4, 8).contains(TrMatrixRegNBanks))
     require(Set(32, 64).contains(TrMatrixRegEntryByteSize))
     private val nameContext = VerilogNameHelper.sanitize(contextName)
@@ -472,10 +472,10 @@ class MultiChannelTrLoader(
                 val traversalRow = currentM(i)
                 val completeBatchCount = MatrixRegTensor_M / TrMatrixRegNBanks.U
                 val traversalBatch = traversalRow / TrMatrixRegNBanks.U
-                val scheduleActive = ABBatchScheduleEnable.B && normalScheduleFullWidth.B &&
+                val scheduleActive = (abBatchSchedule != ABBatchSchedule.Natural).B && normalScheduleFullWidth.B &&
                     traversalBatch < completeBatchCount && batchPermutationValid
                 val physicalBatch = ABBatchSchedule.batch(traversalBatch, completeBatchCount,
-                    ABBatchScheduleMode, ABBatchRotateOffset, ABBatchPermutationMul)
+                    abBatchSchedule)
                 val physicalRow = Mux(scheduleActive,
                     physicalBatch * TrMatrixRegNBanks.U + i.U, traversalRow)
                 // Response tags name the canonical row selected for this request.
@@ -608,12 +608,14 @@ class MultiChannelTrLoader(
             TailByteMask := ConfigInfo.Tensor.TailByteMask
             K_Beat_Count := ConfigInfo.Tensor.K_Beat_Count
             assert(!ConfigInfo.Is_Transpose, s"[$label] transpose is disabled in this baseline")
-            if (ABBatchScheduleEnable && normalScheduleFullWidth && ABBatchScheduleMode == ABBatchSchedule.Permute) {
+            abBatchSchedule match {
+              case ABBatchSchedule.Permute(_, multiplier) if normalScheduleFullWidth =>
                 val completeBatches = ConfigInfo.MatrixRegTensor_M / TrMatrixRegNBanks.U
                 val validCounts = (1 to (Tensor_MN / TrMatrixRegNBanks)).filter(
-                    count => ABBatchSchedule.coprime(ABBatchPermutationMul, count))
+                    count => ABBatchSchedule.coprime(multiplier, count))
                 batchPermutationValid := completeBatches === 0.U || validCounts.map(
                     count => completeBatches === count.U).reduceOption(_ || _).getOrElse(false.B)
+              case _ =>
             }
 
             Is_ZeroLoad := ConfigInfo.LoadTaskInfo.Is_ZeroLoad

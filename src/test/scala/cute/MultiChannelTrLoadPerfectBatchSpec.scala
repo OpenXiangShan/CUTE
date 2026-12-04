@@ -73,12 +73,11 @@ class MultiChannelTRLoadPerfectBatchSpec extends AnyFlatSpec with ChiselScalates
       enablePerfDB = false,
       perfLevel = XSPerfLevel.NORMAL,
       perfDBHartID = 0)
-    case CuteParamsKey => CuteParams.CUTE_8Tops_128SCP.copy(
-      LoaderBridgeChannelConfig = "A8B8CL8CS8",
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(Debug = CuteDebugParams.NoDebug).withChannels("A8B8CL8CS8"),
       L2NBanks = 8,
-      ABPerfectBatchSeedEnable = seedEnabled,
-      Debug = CuteDebugParams.NoDebug,
-      EnableDifftest = false)
+      EnableDifftest = false
+    )
   })
   private implicit val params: Parameters = testParams()
 

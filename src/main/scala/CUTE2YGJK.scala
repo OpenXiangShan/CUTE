@@ -51,7 +51,7 @@ class Cute2TL(implicit p: Parameters) extends LazyModule with CUTEImplParameters
 // CUTE-to-LLC connection node.
 
 class MatrixDataIO(implicit p: Parameters) extends CuteBundle {
-  val data = UInt(512.W)
+  val data = UInt(CuteProfile.BeatBits.W)
   val source = UInt(64.W)
 }
 

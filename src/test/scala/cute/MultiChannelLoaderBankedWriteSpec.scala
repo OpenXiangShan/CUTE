@@ -94,7 +94,7 @@ class MultiChannelLoaderBankedWriteSpec extends AnyFlatSpec with ChiselScalatest
 
   it should "complete a minimal transpose task without normal scheduler state" in {
     implicit val p: Parameters = parameters.alterPartial {
-      case CuteParamsKey => parameters(CuteParamsKey).copy(LoaderBridgeChannelConfig = "A8B8CL8CS8")
+      case CuteParamsKey => parameters(CuteParamsKey).copy(profile = parameters(CuteParamsKey).profile.withChannels("A8B8CL8CS8"))
     }
     test(new TrLoader0Wrapper("TrLoader0_transpose_minimal"))
       .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>

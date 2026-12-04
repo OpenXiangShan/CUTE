@@ -922,7 +922,7 @@ class TrStorerLegacy(implicit p: Parameters) extends CuteModule with CUTEImplPar
     override protected def storePhaseCount: UInt = Store_Phase_Count
     override protected def storeReadLaneCount: Int = StoreReadLaneCount
     override protected def storeTransposeDataBuffer: Vec[Vec[Vec[UInt]]] = Store_Data_Buffer
-    require(outsideDataWidthByte == 64)
+    require(outsideDataWidthByte == CuteProfile.BeatBytes)
     require(Set(4, 8).contains(TrMatrixRegNBanks))
     require(Set(32, 64).contains(TrMatrixRegEntryByteSize))
 
@@ -1181,7 +1181,7 @@ class TransposeReadRequest(implicit p: Parameters) extends CuteBundle {
 class TransposeReadResponse(implicit p: Parameters) extends CuteBundle {
   val slot = Bool()
   val row = UInt(3.W)
-  val data = UInt(512.W)
+  val data = UInt(CuteProfile.BeatBits.W)
 }
 
 class TransposeWriteback(implicit p: Parameters) extends CuteBundle {
@@ -1202,7 +1202,7 @@ class TransposeWriteback(implicit p: Parameters) extends CuteBundle {
   * No memory primitive, byte barrel shifter, or one-hot-minus-one tail mask.
   */
 class TransposeLoadEngine(memoryPorts: Int)(implicit p: Parameters) extends CuteModule {
-  require(outsideDataWidthByte == 64, "SP-2 banks hold one 64-byte response")
+  require(outsideDataWidthByte == CuteProfile.BeatBytes, "SP-2 banks hold one 64-byte response")
   require(Set(1, 2, 4, 8).contains(memoryPorts))
   require(Set(4, 8).contains(TrMatrixRegNBanks))
   require(isPow2(TrMatrixRegEntryByteSize) && TrMatrixRegEntryByteSize >= 32)
