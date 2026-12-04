@@ -2,6 +2,7 @@
 """Run a CUTE evaluation in a clean, disposable checkout on the EDA host."""
 
 import argparse
+from datetime import timedelta
 import fcntl
 from hashlib import sha256
 import json
@@ -14,11 +15,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 SCRIPTS = Path(__file__).resolve().parent
 # Use the driver revision of the generator even when evaluating older RTL.
 SRAM_GENERATOR = SCRIPTS.parent / "vlsi_mem_gen"
+PROGRESS_INTERVAL = 120
 TOOLS_TIMEOUT = {"timing": 24 * 3600, "power": 7 * 3600}
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
@@ -45,6 +48,19 @@ def eda_tool_env(env):
     return clean
 
 
+def session_cpu_seconds(session_id):
+    ticks = 0
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_bytes().rsplit(b")", 1)[1].split()
+        except OSError:
+            continue
+        # Sum user and system time, including children already reaped.
+        if int(fields[3]) == session_id:
+            ticks += sum(int(value) for value in fields[11:15])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
 def run_command(command, cwd, log, timeout, env):
     print(f"Starting {log.stem}", flush=True)
     with log.open("wb") as output:
@@ -52,8 +68,33 @@ def run_command(command, cwd, log, timeout, env):
             command, cwd=cwd, env=env, stdout=output,
             stderr=subprocess.STDOUT, start_new_session=True,
         ) as process:
+            started = time.monotonic()
+            deadline = started + timeout
+            last_cpu = 0.0
             try:
-                status = process.wait(timeout=timeout)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    try:
+                        status = process.wait(timeout=min(PROGRESS_INTERVAL, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        now = time.monotonic()
+                        if now >= deadline:
+                            raise subprocess.TimeoutExpired(command, timeout) from None
+
+                    cpu = max(last_cpu, session_cpu_seconds(process.pid))
+                    elapsed = timedelta(seconds=int(now - started))
+                    meta = os.fstat(output.fileno())
+                    log_state = "no tool output yet"
+                    if meta.st_size:
+                        log_age = timedelta(seconds=max(0, int(time.time() - meta.st_mtime)))
+                        log_state = f"last log write {log_age} ago"
+                    print(
+                        f"{log.stem} running: elapsed {elapsed}, "
+                        f"CPU +{cpu - last_cpu:.1f}s since last update, {log_state}",
+                        flush=True,
+                    )
+                    last_cpu = cpu
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 os.killpg(process.pid, signal.SIGKILL)
                 raise
