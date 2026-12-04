@@ -18,7 +18,11 @@ if {[catch {
     create_clock -name clock -period $env(CUTE_EDA_CLOCK_NS) [get_ports clock]
     source $env(CUTE_EDA_CONSTRAINTS)
     check_timing > check_timing.rpt
-    if {![compile_ultra]} {
+    set compile_options {-no_autoungroup -no_seq_output_inversion -gate_clock}
+    if {[shell_is_in_topographical_mode]} {
+        lappend compile_options -spg
+    }
+    if {![compile_ultra {*}$compile_options]} {
         error "$top synthesis failed"
     }
 
