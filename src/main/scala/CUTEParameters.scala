@@ -339,8 +339,9 @@ object CuteProfile {
   val BeatBytes = 64
   val BeatBits = BeatBytes * 8
 
-  val Default = CuteProfile(Matrix_MN = 8, ReduceWidthByte = 32, isa = CuteIsa.Int8Fp8Bf16)
-  val Minimal = Default.copy(Tensor_MN = 64, Matrix_MN = 4)
+  val Default = CuteProfile(Matrix_MN = 8, ReduceWidthByte = 32,
+    isa = CuteIsa.Int8Fp8Bf16.copy(enableInt4Int32 = true, enableFp16Fp32 = true, enableTf32Fp32 = true))
+  val Minimal = Default.copy(Tensor_MN = 64, Matrix_MN = 4, isa = CuteIsa.Int8Fp8Bf16)
   val Tiny = Minimal.copy(isa = CuteIsa.Fp8Bf16)
   private val eight = ParameterizedLoaderMode(8)
   val DefaultFullBandwidth = Default.copy(channels = LoaderBridgeChannelConfig(trLoader0 = eight, trLoader1 = eight,
