@@ -110,21 +110,10 @@ private[cute] object TestTopFirtoolOptions {
 }
 
 object TestTop extends App {
-  // Keep this profile aligned with the CUTE instance used by XSAI.
+  // Share the CUTE profile used by XSAI's DefaultMatrixConfig.
   val config = baseConfig(6).alterPartial({
     case CuteParamsKey => CuteParams(
-      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
-        Debug = CuteDebugParams.NoDebug,
-        isa = MatrixIsaParams(
-          enableInt8Int32 = true,
-          enableFp8Fp32 = true,
-          enableFp8Fp16 = true,
-          enableFp8Bf16 = true,
-          enableFp16Fp16 = true,
-          enableFp16Fp32 = true,
-          enableBf16Fp32 = true,
-        )
-      ).withChannels("A1BLCL1CS2"),
+      profile = CuteProfile.Default,
       L2NBanks = 8,
       EnableDifftest = false
     )
