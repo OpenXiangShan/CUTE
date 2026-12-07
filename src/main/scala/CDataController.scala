@@ -164,7 +164,6 @@ class CDataController(implicit p: Parameters) extends CuteModule{
                 Store_N_Iterator := 0.U
                 CVectorCount := 0.U
                 DVectorCount := 0.U
-                ReadMatrixRegDataHoldReg := 0.U
                 ReadMatrixRegDataHoldValid := false.B
 
                 assert(MatrixRegWorkingTensor_N === Tensor_MN.U, "MatrixRegWorkingTensor_N = %d is not Full!", MatrixRegWorkingTensor_N)

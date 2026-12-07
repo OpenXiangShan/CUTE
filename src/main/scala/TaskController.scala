@@ -1272,14 +1272,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     }
 
     slots(winHead).valid := false.B
-    slots(winHead).issued := false.B
-    slots(winHead).completed := false.B
-    slots(winHead).readADone := false.B
-    slots(winHead).readBDone := false.B
-    slots(winHead).waitCompleteMask := 0.U
-    slots(winHead).waitReadAMask := 0.U
-    slots(winHead).waitReadBMask := 0.U
-    slots(winHead).opKind := TaskCtrlOpKind.NopLike
   }
 
   when(enqueueFire) {
