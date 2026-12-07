@@ -548,8 +548,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
 
   val trLoader0Ready = !fuTrLoader0.busy && io.trLoader0Config.MicroTaskReady
   val trLoader1Ready = !fuTrLoader1.busy && io.trLoader1Config.MicroTaskReady
-  def trLoadReady(lsu: AmuLsuIO): Bool =
-    Mux(lsu.transpose, trLoader0Ready, trLoader1Ready || trLoader0Ready)
+  val trLoadReady = trLoader0Ready || trLoader1Ready
 
   val scaleControllersReady = io.ASC_MicroTask_Config.zip(io.BSC_MicroTask_Config).map { case (a, b) =>
     a.MicroTaskReady && b.MicroTaskReady
@@ -574,11 +573,11 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val slotFuReady = Mux(
       slotCanConsider,
       MuxLookup(slot.opKind.asUInt, true.B)(Seq(
-        TaskCtrlOpKind.LoadA.asUInt -> trLoadReady(decodeLsu(slotPayload.entry.ctrl)),
-        TaskCtrlOpKind.LoadB.asUInt -> trLoadReady(decodeLsu(slotPayload.entry.ctrl)),
+        TaskCtrlOpKind.LoadA.asUInt -> trLoadReady,
+        TaskCtrlOpKind.LoadB.asUInt -> trLoadReady,
         TaskCtrlOpKind.LoadC.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
         TaskCtrlOpKind.ZeroAcc.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
-        TaskCtrlOpKind.ZeroTr.asUInt -> (!fuTrLoader0.busy && io.trLoader0Config.MicroTaskReady),
+        TaskCtrlOpKind.ZeroTr.asUInt -> trLoadReady,
         TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(slotPayload.entry.ctrl).isacc,
           !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady,
           !fuTrStorer0.busy),
@@ -654,7 +653,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   // ===================== Issue dispatch bridge =====================
   val issueCtrl = issuePayload.entry.ctrl
   val issueLsu = decodeLsu(issueCtrl)
-  val issueTrLoader1 = !issueLsu.transpose && trLoader1Ready
+  val issueTrLoader1 = !trLoader0Ready && trLoader1Ready
   val issueMma = decodeMma(issueCtrl)
   val issueArith = decodeArith(issueCtrl)
 
@@ -830,15 +829,23 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
 
   when(issueFire) {
     switch(issueSlot.opKind) {
-      is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB) {
+      is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB, TaskCtrlOpKind.ZeroTr) {
+        val zero = issueSlot.opKind === TaskCtrlOpKind.ZeroTr
+        val regId = Mux(zero, issueArith.md(1, 0), issueLsu.ms(1, 0))
         val isB = issueSlot.opKind === TaskCtrlOpKind.LoadB
         for ((cfg, unit) <- Seq(io.trLoader0Config, io.trLoader1Config).zipWithIndex) {
-          cfg.LoadTaskInfo.Is_FullLoad := true.B
-          cfg.MatrixRegId := issueLsu.ms(1, 0)
+          cfg.LoadTaskInfo.Is_FullLoad := !zero
+          cfg.LoadTaskInfo.Is_ZeroLoad := zero
+          when (zero) {
+            cfg.Tensor.widths := Bundles.MSew.e8
+            cfg.MatrixRegTensor_M := cuteParams.Tensor_MN.U
+            cfg.MatrixRegTensor_K := (cuteParams.Tensor_K / ReduceWidthByte).U
+          }
+          cfg.MatrixRegId := regId
           cfg.PrefetchTaskId.foreach(_ := issuePayload.seqId)
           cfg.PrefetchStream.foreach(_ := Mux(isB, MatrixPrefetchStream.b, MatrixPrefetchStream.a))
           cfg.Conherent := true.B
-          cfg.Is_Transpose := issueLsu.transpose
+          cfg.Is_Transpose := !zero && issueLsu.transpose
           cfg.MicroTaskValid := (if (unit == 1) issueTrLoader1 else !issueTrLoader1)
           cfg.pc.zip(issueCtrl.pc).foreach { case (to, from) => to := from }
           cfg.coreid.zip(issueCtrl.coreid).foreach { case (to, from) => to := from }
@@ -847,12 +854,12 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         // Existing event positions identify physical TL0/TL1, not the A/B opcode.
         for ((event, kind) <- Seq(loadAllocateEvent -> 0, loadIssueEvent -> 1)) {
           event.eventType := kind.U
-          event.regId := issueLsu.ms(1, 0)
+          event.regId := regId
           event.fifoIdx := issuePayload.fifoIdx
           event.needMask := Mux(issueTrLoader1, "b010".U, "b001".U)
-          event.row := issueLsu.row
-          event.column := issueLsu.column
-          event.transpose := issueLsu.transpose
+          event.row := Mux(zero, 0.U, issueLsu.row)
+          event.column := Mux(zero, 0.U, issueLsu.column)
+          event.transpose := !zero && issueLsu.transpose
           event.isAcc := false.B
           event.slotId := issueSlotIdx
           event.seqId := issuePayload.seqId
@@ -955,49 +962,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         loadIssueEvent.column := 0.U
         loadIssueEvent.transpose := false.B
         loadIssueEvent.isAcc := true.B
-        loadIssueEvent.slotId := issueSlotIdx
-        loadIssueEvent.seqId := issuePayload.seqId
-        loadIssueEventEn := true.B
-      }
-
-      is(TaskCtrlOpKind.ZeroTr) {
-        val regIdx = issueArith.md(1, 0)
-
-        io.trLoader0Config.Tensor.widths := Bundles.MSew.e8
-        io.trLoader0Config.MatrixRegTensor_M := cuteParams.Tensor_MN.U
-        io.trLoader0Config.MatrixRegTensor_K := cuteParams.Tensor_K.U / ReduceWidthByte.U
-        io.trLoader0Config.MatrixRegId := regIdx
-        io.trLoader0Config.MicroTaskValid := true.B
-        io.trLoader0Config.LoadTaskInfo.Is_ZeroLoad := true.B
-        io.trLoader0Config.LoadTaskInfo.Is_FullLoad := false.B
-        io.trLoader0Config.LoadTaskInfo.Is_RepeatRowLoad := false.B
-        io.trLoader0Config.Conherent := true.B
-        io.trLoader0Config.Is_Transpose := false.B
-        if (EnableDifftest) {
-          io.trLoader0Config.pc.get := issueCtrl.pc.get
-          io.trLoader0Config.coreid.get := issueCtrl.coreid.get
-        }
-
-        loadAllocateEvent.eventType := 0.U
-        loadAllocateEvent.regId := regIdx
-        loadAllocateEvent.fifoIdx := issuePayload.fifoIdx
-        loadAllocateEvent.needMask := "b001".U
-        loadAllocateEvent.row := 0.U
-        loadAllocateEvent.column := 0.U
-        loadAllocateEvent.transpose := false.B
-        loadAllocateEvent.isAcc := false.B
-        loadAllocateEvent.slotId := issueSlotIdx
-        loadAllocateEvent.seqId := issuePayload.seqId
-        loadAllocateEventEn := true.B
-
-        loadIssueEvent.eventType := 1.U
-        loadIssueEvent.regId := regIdx
-        loadIssueEvent.fifoIdx := issuePayload.fifoIdx
-        loadIssueEvent.needMask := "b001".U
-        loadIssueEvent.row := 0.U
-        loadIssueEvent.column := 0.U
-        loadIssueEvent.transpose := false.B
-        loadIssueEvent.isAcc := false.B
         loadIssueEvent.slotId := issueSlotIdx
         loadIssueEvent.seqId := issuePayload.seqId
         loadIssueEventEn := true.B
@@ -1435,7 +1399,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     slots(issueSlotIdx).issued := true.B
 
     switch(issueSlot.opKind) {
-      is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB) {
+      is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB, TaskCtrlOpKind.ZeroTr) {
         when(issueTrLoader1) {
           fuTrLoader1.busy := true.B
           fuTrLoader1.ownerSlot := issueSlotIdx
@@ -1451,10 +1415,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       is(TaskCtrlOpKind.ZeroAcc) {
         fuAccLoader0.busy := true.B
         fuAccLoader0.ownerSlot := issueSlotIdx
-      }
-      is(TaskCtrlOpKind.ZeroTr) {
-        fuTrLoader0.busy := true.B
-        fuTrLoader0.ownerSlot := issueSlotIdx
       }
       is(TaskCtrlOpKind.Compute) {
         fuCompute.busy := true.B
@@ -1517,43 +1477,29 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   // ===================== Finish events (load/store) =====================
-  when(trLoader0Done) {
-    val owner = fuTrLoader0.ownerSlot
-    val slotPayload = slotPayloads(owner)
-    val op = slots(owner).opKind
-    val lsu = decodeLsu(slotPayload.entry.ctrl)
-    val arith = decodeArith(slotPayload.entry.ctrl)
-    val reg = Mux(op === TaskCtrlOpKind.ZeroTr, arith.md(1, 0), lsu.ms(1, 0))
+  for ((done, fu, event, enable, mask) <- Seq(
+    (trLoader0Done, fuTrLoader0, loadAFinishEvent, loadAFinishEventEn, "b001".U),
+    (trLoader1Done, fuTrLoader1, loadBFinishEvent, loadBFinishEventEn, "b010".U))) {
+    when(done) {
+      val owner = fu.ownerSlot
+      val slotPayload = slotPayloads(owner)
+      val op = slots(owner).opKind
+      val lsu = decodeLsu(slotPayload.entry.ctrl)
+      val arith = decodeArith(slotPayload.entry.ctrl)
+      val reg = Mux(op === TaskCtrlOpKind.ZeroTr, arith.md(1, 0), lsu.ms(1, 0))
 
-    loadAFinishEvent.eventType := 2.U
-    loadAFinishEvent.regId := reg
-    loadAFinishEvent.fifoIdx := slotPayload.fifoIdx
-    loadAFinishEvent.needMask := "b001".U
-    loadAFinishEvent.row := Mux(op === TaskCtrlOpKind.ZeroTr, 0.U, lsu.row)
-    loadAFinishEvent.column := Mux(op === TaskCtrlOpKind.ZeroTr, 0.U, lsu.column)
-    loadAFinishEvent.transpose := Mux(op === TaskCtrlOpKind.ZeroTr, false.B, lsu.transpose)
-    loadAFinishEvent.isAcc := false.B
-    loadAFinishEvent.slotId := owner
-    loadAFinishEvent.seqId := slotPayload.seqId
-    loadAFinishEventEn := true.B
-  }
-
-  when(trLoader1Done) {
-    val owner = fuTrLoader1.ownerSlot
-    val slotPayload = slotPayloads(owner)
-    val lsu = decodeLsu(slotPayload.entry.ctrl)
-
-    loadBFinishEvent.eventType := 2.U
-    loadBFinishEvent.regId := lsu.ms(1, 0)
-    loadBFinishEvent.fifoIdx := slotPayload.fifoIdx
-    loadBFinishEvent.needMask := "b010".U
-    loadBFinishEvent.row := lsu.row
-    loadBFinishEvent.column := lsu.column
-    loadBFinishEvent.transpose := lsu.transpose
-    loadBFinishEvent.isAcc := false.B
-    loadBFinishEvent.slotId := owner
-    loadBFinishEvent.seqId := slotPayload.seqId
-    loadBFinishEventEn := true.B
+      event.eventType := 2.U
+      event.regId := reg
+      event.fifoIdx := slotPayload.fifoIdx
+      event.needMask := mask
+      event.row := Mux(op === TaskCtrlOpKind.ZeroTr, 0.U, lsu.row)
+      event.column := Mux(op === TaskCtrlOpKind.ZeroTr, 0.U, lsu.column)
+      event.transpose := Mux(op === TaskCtrlOpKind.ZeroTr, false.B, lsu.transpose)
+      event.isAcc := false.B
+      event.slotId := owner
+      event.seqId := slotPayload.seqId
+      enable := true.B
+    }
   }
 
   when(accLoader0Done) {

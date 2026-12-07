@@ -15,7 +15,7 @@ class MultiChannelAccPayloadSpec extends AnyFlatSpec with ChiselScalatestTester 
 
   private def parameters(banks: Int): Parameters = new Config((_, _, _) => {
     case CuteParamsKey =>
-      val geometry = if (banks == 4) CuteParams.CUTE_1Tops_64SCP else CuteParams.CUTE_8Tops_128SCP
+      val geometry = if (banks == 4) CuteParams.CUTE_1Tops_128SCP else CuteParams.CUTE_8Tops_128SCP
       CuteParams(
         profile = geometry.profile.copy(Debug = CuteDebugParams.NoDebug).withChannels(s"TL0${banks}TL1${banks}AL0${banks}TS0${banks}AS0${banks}"),
         L2NBanks = banks,

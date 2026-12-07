@@ -22,146 +22,180 @@ object TransposeTestParams {
     })
 }
 
+/** Score the production FU's complete lines before the shared SRAM scatter.
+  * The oracle follows memory addresses, independently of the source ID encoding.
+  */
 class TransposeBytePlaneSpec extends AnyFlatSpec with ChiselScalatestTester {
-  behavior of "SP-2 DFF transpose engine"
-  private case class Pending(slot: Boolean, row: Int, address: Long)
-  private val base = 0x1000L
-  private val stride = 640L // aligned, non-power-of-two, crosses 4KB physically
-  private def byteAt(r: Int, c: Int, b: Int): Int = (r * 37 + c * 11 + b * 53 + 0x81) & 255
-
-  for (banks <- Seq(4, 8); ports <- Seq(1, banks)) {
-    it should s"transpose tails and sustain overlapping fill/drain with $banks banks and $ports ports" in {
-      test(new TransposeLoadEngine(ports)(TransposeTestParams(banks, ports.toString)))
+  for ((banks, mode, beatBytes) <- Seq((4, "1", 64), (4, "4", 64), (8, "L", 64), (8, "8", 64),
+                                       (8, "L", 32), (8, "8", 32)); unit <- 0 to 1) {
+    it should s"commit complete lines under stalls for TL$unit with $banks banks mode $mode on a ${beatBytes}B bus" in {
+      val preset = TransposeTestParams(banks, mode)
+      // The 17-element e32 ordinary row occupies 68 bytes. Use two legal
+      // beats so the tail exercises column 64 without wrapping the TR row.
+      val params = preset.alterPartial {
+        case CuteParamsKey =>
+          val params = preset(CuteParamsKey)
+          params.copy(profile = params.profile.copy(Tensor_K = if (beatBytes == 32) 64 else 128), outsideDataWidth = beatBytes * 8)
+      }
+      test(TrLoaderBackend(unit, mode == "L")(params))
         .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-          val rng = new Random(514 + banks + ports)
-          dut.io.command.valid.poke(false.B)
-          dut.io.done.ready.poke(false.B)
-          dut.io.writeback.ready.poke(false.B)
-          for (p <- 0 until ports) {
-            dut.io.request(p).ready.poke(false.B)
-            dut.io.response(p).valid.poke(false.B)
-            dut.io.response(p).bits.slot.poke(false.B)
-            dut.io.response(p).bits.row.poke(0.U)
-            dut.io.response(p).bits.data.poke(0.U)
-          }
+          val cfg = dut.io.ConfigInfo
+          val mmu = dut.io.LocalMMUIO
+          val rng = new Random(514 + banks + unit)
+          cfg.MicroTaskValid.poke(false.B)
+          cfg.MicroTaskEndReady.poke(false.B)
+          cfg.Conherent.poke(true.B)
+          cfg.MatrixRegId.poke(0.U)
+          cfg.LoadTaskInfo.Is_FullLoad.poke(true.B)
+          cfg.LoadTaskInfo.Is_ZeroLoad.poke(false.B)
+          cfg.LoadTaskInfo.Is_RepeatRowLoad.poke(false.B)
+          cfg.PrefetchTaskId.foreach(_.poke(0.U))
+          cfg.PrefetchStream.foreach(_.poke(0.U))
+          mmu.Request.foreach(_.ready.poke(false.B))
+          mmu.Response.foreach(_.valid.poke(false.B))
+          dut.io.lines.foreach(_.ready.poke(false.B))
+          dut.reset.poke(true.B)
+          dut.clock.step(2)
+          dut.reset.poke(false.B)
 
-          def run(rows: Int, columns: Int, lg: Int, stalls: Boolean): Unit = {
-            val e = 1 << lg
-            val expected = (for (r <- 0 until rows; c <- 0 until columns; b <- 0 until e) yield {
-              ((c % banks, (c / banks) * 2 + (r * e) / 32, (r * e + b) % 32), byteAt(r, c, b))
-            }).toMap
-            val actual = mutable.Map.empty[(Int, Int, Int), Int]
-            val requests = mutable.Set.empty[Long]
-            val pending = mutable.ArrayBuffer.empty[Pending]
-            dut.io.command.ready.expect(true.B)
-            dut.io.command.bits.base.poke(base.U)
-            dut.io.command.bits.stride.poke(stride.U)
-            dut.io.command.bits.rows.poke(rows.U)
-            dut.io.command.bits.columns.poke(columns.U)
-            dut.io.command.bits.widths.poke(lg.U)
-            dut.io.command.valid.poke(true.B)
+          for (n <- Seq(1, 2, 4, 8); trans <- Seq(false, true);
+               (height, width) <- Seq((0, 0), (1, 1), (7, 9), (9, 17),
+                 ((128 / n) - 1, if (trans) 127 else 128 / n),
+                 (128 / n, if (trans) 128 else 128 / n))
+               if trans || width * n <= 2 * dut.Tensor_K) {
+            val base = 4096
+            val stride = 640
+            val beatNibbles = beatBytes * 2
+            val beats = (width * n + beatNibbles - 1) / beatNibbles
+            val tail = width * n % beatNibbles
+            require(if (trans) height * n <= 2 * dut.Tensor_K && width <= dut.Tensor_MN
+                    else width * n <= 2 * dut.Tensor_K && height <= dut.Tensor_MN)
+            val goal = (for (r <- 0 until height; k <- 0 until beats) yield (r, k)).toSet
+            val requests = mutable.Set.empty[(Int, Int)]
+            val commits = mutable.Set.empty[(Int, Int)]
+            case class Reply(id: BigInt, row: Int, beat: Int)
+            val pending = Array.fill(banks)(mutable.ArrayBuffer.empty[Reply])
+            val offered = Array.fill[Option[Reply]](banks)(None)
+            def data(r: Int, k: Int): BigInt = (0 until beatBytes).foldLeft(BigInt(0)) { (v, i) =>
+              v | (BigInt((r * 37 + k * 67 + i * 53 + 0x81) & 255) << (8 * i))
+            }
+            cfg.MicroTaskReady.expect(true.B)
+            cfg.Is_Transpose.poke(trans.B)
+            cfg.MatrixRegTensor_M.poke(height.U)
+            cfg.MatrixRegTensor_K.poke(beats.U)
+            cfg.Tensor.baseVaddr.poke(base.U)
+            cfg.Tensor.stride.poke(stride.U)
+            cfg.Tensor.K_Beat_Count.poke(beats.U)
+            cfg.Tensor.widths.poke(Map(1 -> 7, 2 -> 0, 4 -> 1, 8 -> 2)(n).U)
+            cfg.Tensor.HasTail.poke((tail != 0).B)
+            cfg.Tensor.TailByteMask.poke(((tail + 1) / 2).U)
+            cfg.Tensor.oddE4Tail.poke((tail % 2 != 0).B)
+            cfg.MicroTaskValid.poke(true.B)
             dut.clock.step()
-            dut.io.command.valid.poke(false.B)
-            var cycle = 0
-            var overlap = false
-            var heldOutput: Option[BigInt] = None
-            val heldRequests = Array.fill[Option[Pending]](ports)(None)
-            while (!dut.io.done.valid.peek().litToBoolean && cycle < 4000) {
-              val outReady = !stalls || rng.nextInt(4) != 0
-              dut.io.writeback.ready.poke(outReady.B)
-              val offered = (0 until ports).map(p =>
-                if (stalls && rng.nextInt(5) == 0) None
-                else rng.shuffle(pending.filter(_.row % ports == p).toSeq).headOption)
-              for (p <- 0 until ports) {
-                dut.io.request(p).ready.poke((!stalls || rng.nextInt(4) != 0).B)
-                val resp = dut.io.response(p)
-                resp.valid.poke(offered(p).nonEmpty.B)
-                offered(p).foreach { m =>
-                  val r = ((m.address - base) / stride).toInt
-                  val colByte = ((m.address - base) % stride).toInt
-                  val bits = (0 until 64).foldLeft(BigInt(0)) { (x, i) =>
-                    x | (BigInt(byteAt(r, (colByte + i) / e, (colByte + i) % e)) << (8 * i))
-                  }
-                  resp.bits.slot.poke(m.slot.B)
-                  resp.bits.row.poke(m.row.U)
-                  resp.bits.data.poke(bits.U)
+            cfg.MicroTaskValid.poke(false.B)
+            var cycles = 0
+            while (!cfg.MicroTaskEndValid.peek().litToBoolean && cycles < 4000) {
+              for (i <- 0 until banks) {
+                mmu.Request(i).ready.poke((rng.nextInt(4) != 0).B)
+                if (offered(i).isEmpty && pending(i).nonEmpty && rng.nextInt(4) != 0)
+                  offered(i) = Some(pending(i).remove(rng.nextInt(pending(i).size)))
+                val rsp = mmu.Response(i)
+                rsp.valid.poke(offered(i).nonEmpty.B)
+                offered(i).foreach { x =>
+                  rsp.bits.ReseponseSourceID.poke(x.id.U)
+                  rsp.bits.ReseponseData.poke(data(x.row, x.beat).U)
+                  rsp.bits.ReseponseConherent.poke(true.B)
                 }
               }
-              var received = false
-              for (p <- offered.indices if offered(p).nonEmpty && dut.io.response(p).ready.peek().litToBoolean) {
-                assert(pending.contains(offered(p).get))
-                pending -= offered(p).get
-                received = true
-              }
-              for (p <- 0 until ports) {
-                val req = dut.io.request(p)
-                if (req.valid.peek().litToBoolean) {
-                  val m = Pending(req.bits.slot.peek().litToBoolean, req.bits.row.peek().litValue.toInt,
-                    req.bits.address.peek().litValue.toLong)
-                  heldRequests(p).foreach(old => assert(m == old, "request changed under backpressure"))
-                  if (req.ready.peek().litToBoolean) {
-                    assert(!requests(m.address), s"duplicate address ${m.address}")
-                    assert(!pending.exists(x => x.slot == m.slot && x.row == m.row), "slot reused too early")
-                    requests += m.address
-                    pending += m
-                    heldRequests(p) = None
-                  } else heldRequests(p) = Some(m)
-                } else assert(heldRequests(p).isEmpty, "request withdrawn under backpressure")
-              }
-              val out = dut.io.writeback
-              if (out.valid.peek().litToBoolean) {
-                // Pack the hardware fields in software; avoid constructing
-                // hardware (asUInt) in the test driver's simulation context.
-                val signature = out.bits.data.map(_.peek().litValue).foldLeft(BigInt(0))((a, x) => (a << 256) | x) ^
-                  out.bits.mask.map(_.peek().litValue).foldLeft(BigInt(0))((a, x) => (a << 64) | x)
-                heldOutput.foreach(old => assert(old == signature, "writeback changed under backpressure"))
-                heldOutput = if (outReady) None else Some(signature)
-                if (outReady) {
-                  overlap ||= received
-                  for (bank <- 0 until banks) {
-                    val addr = out.bits.address(bank).peek().litValue.toInt
-                    val mask = out.bits.mask(bank).peek().litValue
-                    val data = out.bits.data(bank).peek().litValue
-                    for (b <- 0 until 32) assert(mask.testBit(2*b) == mask.testBit(2*b+1))
-                    for (b <- 0 until 32 if mask.testBit(2*b)) {
-                      val key = (bank, addr, b)
-                      assert(!actual.contains(key), s"duplicate write $key")
-                      actual(key) = ((data >> (8 * b)) & 255).toInt
-                    }
-                  }
+              dut.io.lines.foreach(_.ready.poke((rng.nextInt(4) != 0).B))
+              for (i <- 0 until banks) {
+                if (offered(i).nonEmpty && mmu.Response(i).ready.peek().litToBoolean) offered(i) = None
+                val req = mmu.Request(i)
+                if (req.valid.peek().litToBoolean && req.ready.peek().litToBoolean) {
+                  val offset = req.bits.RequestAddr.peek().litValue.toInt - base
+                  assert(offset >= 0 && offset % beatBytes == 0)
+                  val row = offset / stride
+                  val k = (offset % stride) / beatBytes
+                  assert(goal((row, k)) && requests.add((row, k)))
+                  pending(i) += Reply(req.bits.RequestSourceID.peek().litValue, row, k)
                 }
-              } else assert(heldOutput.isEmpty, "writeback withdrawn under backpressure")
+              }
+              for (line <- dut.io.lines if line.valid.peek().litToBoolean && line.ready.peek().litToBoolean) {
+                val y = line.bits.position.row.peek().litValue.toInt
+                val x = line.bits.position.column.peek().litValue.toInt
+                val (r, k) = if (trans) (x / n, y * n / beatNibbles) else (y, x / beatNibbles)
+                assert(if (trans) x % n == 0 && y % (beatNibbles / n) == 0 else x % beatNibbles == 0)
+                line.bits.position.transpose.expect(trans.B)
+                assert(requests((r, k)) && commits.add((r, k)),
+                  s"row=$r beat=$k y=$y x=$x cycle=$cycles shape=$height,$width nibbles=$n transpose=$trans")
+                line.bits.data.expect(data(r, k).U)
+                val valid = if (tail != 0 && k == beats - 1) tail else beatNibbles
+                line.bits.mask.expect(((BigInt(1) << valid) - 1).U)
+              }
               dut.clock.step()
-              cycle += 1
+              cycles += 1
             }
-            assert(cycle < 4000, s"timeout rows=$rows columns=$columns lg=$lg pending=$pending")
-            assert(pending.isEmpty)
-            assert(requests.size == rows * ((columns * e + 63) / 64))
-            assert(actual.toMap == expected, s"transpose mismatch rows=$rows columns=$columns lg=$lg")
-            dut.io.command.ready.expect(false.B)
+            assert(cycles < 4000 && commits == goal && requests == goal)
+            assert(pending.forall(_.isEmpty) && offered.forall(_.isEmpty))
+            mmu.Response.foreach(_.valid.poke(false.B))
             dut.clock.step(3)
-            dut.io.done.valid.expect(true.B) // completion must wait for its consumer
-            dut.io.done.ready.poke(true.B)
+            cfg.MicroTaskEndValid.expect(true.B)
+            cfg.MicroTaskEndReady.poke(true.B)
             dut.clock.step()
-            dut.io.done.ready.poke(false.B)
-            dut.io.command.ready.expect(true.B)
-            if (!stalls && rows * e == 64 && columns == (if (banks == 8) 128 else 64)) {
-              val groups = ((rows + 7) / 8) * ((columns * e + 63) / 64)
-              val ideal = math.max(8 / ports, 64 / (banks * e))
-              assert(cycle <= 10 + groups * (ideal + 4), s"unexpected throughput regression: $cycle cycles")
-              assert(overlap, "ping-pong never overlapped fill and output")
-              println(f"SP2_PERF banks=$banks ports=$ports e${8 * e} bytes=${rows * columns * e} cycles=$cycle B/cycle=${rows * columns * e.toDouble / cycle}%.2f")
-            }
-          }
-          for (lg <- 0 to 2) {
-            run(0, 0, lg, stalls = true)
-            run(1, 1, lg, stalls = true)
-            run(7, 9, lg, stalls = true)
-            run(9, 17, lg, stalls = true)
-            run(64 / (1 << lg) - 1, (if (banks == 8) 127 else 63), lg, stalls = true)
-            run(64 / (1 << lg), (if (banks == 8) 128 else 64), lg, stalls = false)
+            cfg.MicroTaskEndReady.poke(false.B)
           }
         }
+    }
+  }
+
+  for (mode <- Seq("L", "8"); unit <- 0 to 1) {
+    it should s"clear both 32B beats of every TR row under stalls on TL$unit in mode $mode" in {
+      val preset = TransposeTestParams(8, mode)
+      val params = preset.alterPartial {
+        case CuteParamsKey => preset(CuteParamsKey).copy(outsideDataWidth = 256)
+      }
+      test(TrLoaderBackend(unit, mode == "L")(params)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+        val cfg = dut.io.ConfigInfo
+        val mem = dut.io.LocalMMUIO
+        mem.Response.foreach(_.valid.poke(false.B))
+        mem.Request.foreach(_.ready.poke(true.B))
+        cfg.MicroTaskValid.poke(false.B)
+        cfg.MicroTaskEndReady.poke(false.B)
+        dut.reset.poke(true.B)
+        dut.clock.step(2)
+        dut.reset.poke(false.B)
+        cfg.LoadTaskInfo.Is_ZeroLoad.poke(true.B)
+        cfg.MatrixRegId.poke(3.U)
+        cfg.MicroTaskReady.expect(true.B)
+        cfg.MicroTaskValid.poke(true.B)
+        dut.clock.step()
+        cfg.MicroTaskValid.poke(false.B)
+
+        val rng = new Random(293)
+        val expected = (for (row <- 0 until dut.Tensor_MN; byte <- 0 until dut.Tensor_K by 32)
+          yield (row, 2 * byte)).toSet
+        val seen = mutable.Set.empty[(Int, Int)]
+        var cycles = 0
+        while (!cfg.MicroTaskEndValid.peek().litToBoolean && cycles < 2000) {
+          dut.io.lines.foreach(_.ready.poke(rng.nextBoolean().B))
+          mem.Request.foreach(_.valid.expect(false.B))
+          dut.io.MatrixRegId.expect(3.U)
+          for (line <- dut.io.lines if line.valid.peek().litToBoolean && line.ready.peek().litToBoolean) {
+            line.bits.data.expect(0.U)
+            line.bits.mask.expect(((BigInt(1) << 64) - 1).U)
+            line.bits.position.transpose.expect(false.B)
+            val position = (line.bits.position.row.peek().litValue.toInt, line.bits.position.column.peek().litValue.toInt)
+            assert(expected(position) && seen.add(position))
+          }
+          dut.clock.step()
+          cycles += 1
+        }
+        cfg.MicroTaskEndValid.expect(true.B)
+        assert(seen == expected)
+        cfg.MicroTaskEndReady.poke(true.B)
+        dut.clock.step()
+        cfg.MicroTaskReady.expect(true.B)
+      }
     }
   }
 }
