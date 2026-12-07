@@ -17,6 +17,9 @@ if {[catch {
 
     create_clock -name clock -period $env(CUTE_EDA_CLOCK_NS) [get_ports clock]
     source $env(CUTE_EDA_CONSTRAINTS)
+    if {[info exists env(CUTE_EDA_SETUP_UNCERTAINTY_NS)] && $env(CUTE_EDA_SETUP_UNCERTAINTY_NS) ne ""} {
+        set_clock_uncertainty -setup $env(CUTE_EDA_SETUP_UNCERTAINTY_NS) [get_clocks clock]
+    }
     check_timing > check_timing.rpt
     set compile_options {-no_autoungroup -no_seq_output_inversion -gate_clock}
     if {[shell_is_in_topographical_mode]} {

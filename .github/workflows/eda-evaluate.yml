@@ -12,6 +12,16 @@ on:
         options:
           - timing
           - power
+      clock_period_ps:
+        description: Clock period in ps for timing and area (min 333.333, about 3 GHz)
+        required: true
+        type: number
+        default: 400
+      setup_uncertainty_ps:
+        description: Setup clock uncertainty in ps for timing and area (0 or more)
+        required: true
+        type: number
+        default: 100
       revision:
         description: Full CUTE commit SHA on master (leave blank to evaluate the dispatch commit)
         type: string
@@ -38,6 +48,8 @@ jobs:
         shell: bash
         env:
           ANALYSIS: ${{ inputs.analysis }}
+          CLOCK_PERIOD_PS: ${{ inputs.clock_period_ps }}
+          SETUP_UNCERTAINTY_PS: ${{ inputs.setup_uncertainty_ps }}
           REVISION: ${{ inputs.revision }}
         run: |
           umask 027
@@ -54,8 +66,12 @@ jobs:
             echo "::error::Use a full commit SHA reachable from CUTE master."
             exit 1
           fi
+          clock_args=()
           case "$ANALYSIS" in
-            timing|power) ;;
+            timing)
+              clock_args+=("--clock-period-ps=$CLOCK_PERIOD_PS" "--setup-uncertainty-ps=$SETUP_UNCERTAINTY_PS")
+              ;;
+            power) ;;
             *) echo "::error::Unknown EDA analysis."; exit 1 ;;
           esac
           run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -80,7 +96,7 @@ jobs:
           if ! bash "$launcher" python3 "$driver/scripts/eda/run.py" \
               "$ANALYSIS" "$GITHUB_WORKSPACE" "$profile" \
               "$state/netlists" "$run_dir/results" --group-readable \
-              --github-summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$driver_log"; then
+              --github-summary "$GITHUB_STEP_SUMMARY" "${clock_args[@]}" 2>&1 | tee "$driver_log"; then
             echo "::error::EDA evaluation failed. See $driver_log"
             exit 1
           fi

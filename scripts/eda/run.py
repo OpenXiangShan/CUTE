@@ -21,6 +21,7 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 # Use the driver revision of the generator even when evaluating older RTL.
 SRAM_GENERATOR = SCRIPTS.parent / "vlsi_mem_gen"
+MIN_CLOCK_PERIOD_PS = 333.333
 PROGRESS_INTERVAL = 120
 TOOLS_TIMEOUT = {"timing": 24 * 3600, "power": 7 * 3600}
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
@@ -261,16 +262,33 @@ def make_group_readable(directory):
     subprocess.run(["chmod", "-R", "g+rX", directory], check=True)
 
 
-def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=False):
+def evaluate(
+    analysis, checkout, profile_dir, cache, results, *,
+    clock_period_ps=None, setup_uncertainty_ps=None, group_readable=False,
+):
+    if clock_period_ps is not None and (
+        analysis != "timing" or not math.isfinite(clock_period_ps) or clock_period_ps < MIN_CLOCK_PERIOD_PS
+    ):
+        raise ValueError(
+            f"--clock-period-ps requires timing and a finite period of at least {MIN_CLOCK_PERIOD_PS:g} ps"
+        )
+    if setup_uncertainty_ps is not None and (
+        analysis != "timing" or not math.isfinite(setup_uncertainty_ps) or setup_uncertainty_ps < 0
+    ):
+        raise ValueError("--setup-uncertainty-ps requires timing and a finite nonnegative value")
+    if setup_uncertainty_ps is None and clock_period_ps is not None:
+        setup_uncertainty_ps = 100
+
     revision = git(checkout, "rev-parse", "HEAD")
     if git(checkout, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("The CUTE checkout has tracked changes")
 
     profile_file = profile_dir / "profile.json"
     profile = json.loads(profile_file.read_text())
-    clock = profile["clock_ns"]
+    clock = profile["clock_ns"] if clock_period_ps is None else clock_period_ps / 1000
     if type(clock) not in (int, float) or not math.isfinite(clock) or clock <= 0:
         raise ValueError("profile.json clock_ns must be positive")
+    setup_uncertainty = None if setup_uncertainty_ps is None else setup_uncertainty_ps / 1000
     for field in ("id", "corner", "toolset_id"):
         if not isinstance(profile[field], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile[field]):
             raise ValueError(f"Invalid profile field {field}")
@@ -287,6 +305,7 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
     env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
     env.update(
         CUTE_EDA_TOP=top, CUTE_EDA_CLOCK_NS=str(clock), CUTE_EDA_CORNER=profile["corner"],
+        CUTE_EDA_SETUP_UNCERTAINTY_NS="" if setup_uncertainty is None else str(setup_uncertainty),
         CUTE_EDA_LIBRARIES=str(profile_dir / "libraries.tcl"),
         CUTE_EDA_CONSTRAINTS=str(profile_dir / "constraints.tcl"),
         CUTE_EDA_SRAM_MODE=sram_mode,
@@ -300,7 +319,7 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
         env["CUTE_EDA_SRAM_LIBRARIES"] = str(sram_libraries)
         inputs.extend((profile_dir / "prepare-rtl", sram_libraries))
     fingerprint = sha256(
-        f"{revision}\n{difftest_sha}\n{profile_dir}\n{sram_mode}\n".encode()
+        f"{revision}\n{difftest_sha}\n{profile_dir}\n{sram_mode}\n{clock}\n{setup_uncertainty}\n".encode()
     )
     for item in inputs:
         fingerprint.update(sha256(item.read_bytes()).digest())
@@ -324,6 +343,8 @@ def evaluate(analysis, checkout, profile_dir, cache, results, *, group_readable=
         ),
         "Reused synthesis": "yes" if reused else "no",
     }
+    if setup_uncertainty is not None:
+        summary["Setup clock uncertainty (ns)"] = setup_uncertainty
     if analysis == "power":
         summary.update(power(netlist, profile_dir, results, env))
     else:
@@ -340,12 +361,18 @@ def main():
     parser.add_argument("analysis", choices=("timing", "power"))
     for argument in ("checkout", "profile", "cache", "results"):
         parser.add_argument(argument, type=lambda value: Path(value).resolve())
+    parser.add_argument(
+        "--clock-period-ps", type=float,
+        help=f"override the timing clock period ({MIN_CLOCK_PERIOD_PS:g} ps or longer)",
+    )
+    parser.add_argument("--setup-uncertainty-ps", type=float, help="override setup clock uncertainty for timing")
     parser.add_argument("--github-summary", type=Path, help="append the evaluation summary as Markdown")
     parser.add_argument("--group-readable", action="store_true", help="share results with the runner group")
     args = parser.parse_args()
     os.umask(0o027 if args.group_readable else 0o077)
     summary = evaluate(
         args.analysis, args.checkout, args.profile, args.cache, args.results,
+        clock_period_ps=args.clock_period_ps, setup_uncertainty_ps=args.setup_uncertainty_ps,
         group_readable=args.group_readable,
     )
     if args.github_summary is not None:
