@@ -653,12 +653,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val issueMma = decodeMma(issueCtrl)
   val issueArith = decodeArith(issueCtrl)
 
-  private def computeKFromMsew(k: UInt, msew: UInt): UInt = {
-    MuxLookup(msew(1, 0), k)(Seq(
+  private def computeKBytes(mma: AmuMmaIO): UInt = {
+    val k = mma.mtilek
+    // The MMA payload encodes width in two bits and signedness/variant in bit 2.
+    MuxLookup(mma.types1(1, 0), k)(Seq(
       Bundles.MSew.e8 -> k,
       Bundles.MSew.e16 -> (k << 1),
       Bundles.MSew.e32 -> (k << 2),
-      Bundles.MSew.e4 -> (k >> 1)
+      Bundles.MSew.e4(1, 0) -> Mux(mma.isfp, k, k >> 1)
     ))
   }
 
@@ -1002,7 +1004,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         val cReg = issueMma.md(1, 0)
         val mVal = issueMma.mtilem
         val nVal = issueMma.mtilen
-        val kVal = computeKFromMsew(issueMma.mtilek, issueMma.types1)
+        val kVal = computeKBytes(issueMma)
         val mmaComputeType = decodeMmaComputeType(issueMma)
 
         io.ADC_MicroTask_Config.MicroTaskValid := true.B
@@ -1199,7 +1201,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     computeReadAFinishEvent.fifoIdx := slotPayload.fifoIdx
     computeReadAFinishEvent.mtilem := mma.mtilem
     computeReadAFinishEvent.mtilen := mma.mtilen
-    computeReadAFinishEvent.mtilek := computeKFromMsew(mma.mtilek, mma.types1)
+    computeReadAFinishEvent.mtilek := computeKBytes(mma)
     computeReadAFinishEvent.isMma := true.B
     computeReadAFinishEvent.isFp := mma.isfp
     computeReadAFinishEvent.slotId := owner
@@ -1222,7 +1224,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     computeReadBFinishEvent.fifoIdx := slotPayload.fifoIdx
     computeReadBFinishEvent.mtilem := mma.mtilem
     computeReadBFinishEvent.mtilen := mma.mtilen
-    computeReadBFinishEvent.mtilek := computeKFromMsew(mma.mtilek, mma.types1)
+    computeReadBFinishEvent.mtilek := computeKBytes(mma)
     computeReadBFinishEvent.isMma := true.B
     computeReadBFinishEvent.isFp := mma.isfp
     computeReadBFinishEvent.slotId := owner
@@ -1245,7 +1247,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     computeWriteCFinishEvent.fifoIdx := slotPayload.fifoIdx
     computeWriteCFinishEvent.mtilem := mma.mtilem
     computeWriteCFinishEvent.mtilen := mma.mtilen
-    computeWriteCFinishEvent.mtilek := computeKFromMsew(mma.mtilek, mma.types1)
+    computeWriteCFinishEvent.mtilek := computeKBytes(mma)
     computeWriteCFinishEvent.isMma := true.B
     computeWriteCFinishEvent.isFp := mma.isfp
     computeWriteCFinishEvent.slotId := owner
