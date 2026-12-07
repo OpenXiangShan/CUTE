@@ -3,8 +3,14 @@
 Run **CUTE EDA** from the GitHub Actions page on `master` and select
 `timing` for timing and area or `power` for power. Leave the revision
 blank to evaluate the dispatch commit, or supply a full commit SHA reachable
-from CUTE `master`. The self-hosted runner publishes the evaluated SHA and
-measured values in the workflow run summary.
+from CUTE `master`. For timing and area, enter a `clock_period_ps` value
+of at least 333.333 (about 3 GHz). The default is 400 ps (2.5 GHz).
+Use 500 ps for 2 GHz.
+`setup_uncertainty_ps` defaults to 100 and accepts any finite nonnegative
+value, including 0. Timing and area take any hold uncertainty from the site
+constraints. Power uses the clock period and constraints from the site profile.
+The workflow summary includes the evaluated SHA, clock period, setup uncertainty
+when set by the workflow, and measured values.
 
 Timing and area use `CUTEV2Top` as the synthesis top. The driver builds
 the standalone RTL file list via `make gen-test-top` and Design Compiler
@@ -49,10 +55,11 @@ run it clears the submodule working trees and keeps their Git objects in
 Provide these files in the profile directory.
 
 - `profile.json` contains `id`, `corner`, `toolset_id`, `clock_ns`,
-  `difftest_checkout`, and `difftest_commit`. Use a fixed positive clock period
-  in ns and a dedicated clean difftest checkout at the specified full SHA. Give
-  each tool and standard-cell library bundle a distinct `toolset_id`. For
-  power runs, also identify the SRAM library and simulation model bundle.
+  `difftest_checkout`, and `difftest_commit`. Use a positive clock period in
+  ns for power and local runs without a period override. Use a dedicated clean
+  difftest checkout at the specified full SHA. Give each tool and standard-cell
+  library bundle a distinct `toolset_id`. For power runs, also identify the
+  SRAM library and simulation model bundle.
   Change that ID when referenced library, model, Tcl or tool content changes.
   The initial standalone `TestTop` build was verified with difftest
   `e84e4f900ad280f76fc49c38bd98a350de168621`.
@@ -65,7 +72,9 @@ Provide these files in the profile directory.
 - `constraints.tcl` adds the input and output constraints, uncertainty and
   justified timing exceptions for the selected top. The top is available
   as `CUTE_EDA_TOP` for any port-specific constraints. The driver creates
-  the clock from `clock_ns` and passes the synthesized SDC to PrimeTime.
+  the clock before sourcing this file and applies any setup uncertainty
+  from the timing override afterward. The power flow passes the synthesized
+  SDC to PrimeTime.
 - Timing and area runs skip behavioral SRAM generation. Design Compiler
   reads the generated RTL and one file of empty SRAM modules.
   Power runs require executable `prepare-rtl BUILD_DIR FILELIST`, which maps
@@ -85,18 +94,20 @@ With the profile ready, run either analysis from a fresh disposable CUTE
 checkout at the commit to evaluate. Choose a new results directory each time.
 
 ```sh
-python3 scripts/eda/run.py timing /work/CUTE /private/cute-profile /private/netlists /private/timing-run
+python3 scripts/eda/run.py timing /work/CUTE /private/cute-profile /private/netlists /private/timing-run \
+  --clock-period-ps 400 --setup-uncertainty-ps 100
 python3 scripts/eda/run.py power /work/CUTE /private/cute-profile /private/netlists /private/power-run
 ```
 
 The cache key includes the CUTE commit, pinned difftest revision, profile,
-SRAM mode, synthesis scripts and memory generator. Timing uses empty SRAM
-black boxes, so synthesis avoids expanding SRAM storage into registers. The
-reported area excludes SRAM cells and timing paths inside the SRAMs. Power
-uses a separate macro-mapped netlist and cache key. Use the same profile and
-workload when comparing revisions. The results retain the setup, hold
-and area reports. The power job retains the switching activity report for
-checking FSDB annotation.
+SRAM mode, clock period, setup uncertainty override, synthesis scripts and
+memory generator. Timing uses empty SRAM black boxes, so synthesis avoids
+expanding SRAM storage into registers. The reported area excludes SRAM cells
+and timing paths inside the SRAMs. Power uses a separate macro-mapped netlist
+and cache key. Use the same profile, clock period, setup uncertainty and
+workload when comparing revisions. The results retain the setup, hold and
+area reports. The power job retains the switching activity report for checking
+FSDB annotation.
 
 The EDA site supplies PDK libraries, power-run SRAM mapping and the VCS
 testbench. Configure the site inputs for each analysis before dispatching the job.
