@@ -383,7 +383,12 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val ownerSlot = UInt(SlotIdxWidth.W)
   }
 
-  val slots = RegInit(VecInit(Seq.fill(WinDepth)(0.U.asTypeOf(new IssueWindowSlot))))
+  val slots = RegInit(VecInit(Seq.fill(WinDepth) {
+    val slot = Wire(new IssueWindowSlot)
+    slot := DontCare
+    slot.valid := false.B
+    slot
+  }))
   // Enqueue initializes the payload before the corresponding slot becomes valid.
   val slotPayloads = Reg(Vec(WinDepth, new IssueWindowPayload))
   val winHead = RegInit(0.U(SlotIdxWidth.W))
