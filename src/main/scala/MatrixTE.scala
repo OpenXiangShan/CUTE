@@ -2,6 +2,7 @@
 package cute
 
 import chisel3._
+import chisel3.experimental.hierarchy.Instantiate
 import chisel3.util._
 import org.chipsalliance.cde.config._
 // import boom.exu.ygjk._
@@ -29,8 +30,9 @@ class MatrixTE(implicit p: Parameters) extends CuteModule{
     })
     dontTouch(io)
 
-    // Instantiate reduction PEs.
-    val Matrix = VecInit.tabulate(Matrix_MN, Matrix_MN){(x,y) => Module(new FReducePE()(cuteFpeParameters)).io}
+    // All reduction PEs in an array share the same module definition.
+    private val peParams = cuteFpeParameters
+    val Matrix = VecInit.tabulate(Matrix_MN, Matrix_MN){(x,y) => Instantiate(new FReducePE()(peParams)).io}
 
     // Configure the operation type.
     val ComputeType = Reg(UInt(MteComputeType.ComputeTypeBitWidth.W))
