@@ -75,6 +75,7 @@ class BMLWrapper(contextName: String = "BML")(implicit p: Parameters) extends Cu
         bToAConfig.PrefetchTaskId.zip(io.ConfigInfo.PrefetchTaskId).foreach { case (to, from) => to := from }
         bToAConfig.PrefetchStream.zip(io.ConfigInfo.PrefetchStream).foreach { case (to, from) => to := from }
         bToAConfig.Conherent := io.ConfigInfo.Conherent
+        bToAConfig.ReadOnce := false.B
         bToAConfig.Is_Transpose := io.ConfigInfo.Is_Transpose
         bToAConfig.MicroTaskValid := io.ConfigInfo.MicroTaskValid
         bToAConfig.MicroTaskEndReady := io.ConfigInfo.MicroTaskEndReady

@@ -42,6 +42,7 @@ class MultiChannelsABMemLoader(
     val MatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val MatrixRegTensor_K = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val Conherent = RegInit(true.B)
+    val ReadOnce = RegInit(false.B)
     val Stride = RegInit(0.U((MMUAddrWidth).W))
 
     val HasTail = RegInit(false.B)
@@ -75,6 +76,7 @@ class MultiChannelsABMemLoader(
     class LoaderReadReq extends Bundle {
         val addr = UInt(MMUAddrWidth.W)
         val coherent = Bool()
+        val readOnce = Bool()
         val sourceId = UInt(64.W)
         val mask = UInt(MMUMaskWidth.W)
     }
@@ -241,6 +243,7 @@ class MultiChannelsABMemLoader(
                 reqQueue.io.enq.bits.addr := BaseVAddr + physicalRow * Stride +
                   (scheduledBeat << log2Ceil(outsideDataWidthByte))
                 reqQueue.io.enq.bits.coherent := Conherent
+                reqQueue.io.enq.bits.readOnce := ReadOnce
                 reqQueue.io.enq.bits.mask := Fill(MMUMaskWidth, 1.U(1.W))
                 reqQueue.io.enq.bits.sourceId := sourceId
 
@@ -248,6 +251,7 @@ class MultiChannelsABMemLoader(
                 request.bits := 0.U.asTypeOf(request.bits)
                 request.bits.RequestAddr := reqQueue.io.deq.bits.addr
                 request.bits.RequestConherent := reqQueue.io.deq.bits.coherent
+                request.bits.ReadOnce := reqQueue.io.deq.bits.readOnce
                 request.bits.RequestMask := reqQueue.io.deq.bits.mask
                 request.bits.RequestSourceID := reqQueue.io.deq.bits.sourceId
                 reqQueue.io.deq.ready := request.ready
@@ -362,6 +366,7 @@ class MultiChannelsABMemLoader(
             Is_ZeroLoad := ConfigInfo.LoadTaskInfo.Is_ZeroLoad
             Is_FullLoad := ConfigInfo.LoadTaskInfo.Is_FullLoad
             Conherent := ConfigInfo.Conherent
+            ReadOnce := ConfigInfo.ReadOnce
 
 
 

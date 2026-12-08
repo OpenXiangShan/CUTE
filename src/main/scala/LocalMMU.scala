@@ -140,6 +140,8 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
 
         candidate.valid := req.valid && legalType && (!useAllocatedId || !allocFull)
         candidate.bits.request := req.bits
+        // Only the A loader can carry the immutable-weight policy.
+        candidate.bits.request.ReadOnce := (if (sourceIsA(source)) req.bits.ReadOnce else false.B)
         if (!sourceIsWrite(source)) {
             candidate.bits.request.MatrixTraceTag.foreach(_ := 0.U)
         }

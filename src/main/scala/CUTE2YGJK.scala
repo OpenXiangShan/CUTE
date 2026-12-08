@@ -15,6 +15,8 @@ import xscache.coupledL2.{
   AmeIndexField,
   AmeIndexKey,
   MatrixField,
+  MatrixReadOnceField,
+  MatrixReadOnceKey,
   MatrixKey
 }
 import xscache.coupledL2.prefetch.{
@@ -38,7 +40,8 @@ class Cute2TL(implicit p: Parameters) extends LazyModule with CUTEImplParameters
         )),
         requestFields = Seq(
           MatrixField(2),
-          AmeIndexField()
+          AmeIndexField(),
+          MatrixReadOnceField()
         ) ++ (if (EnableMatrixPrefetch) Seq(MatrixPrefetchTagField()) else Nil) ++ Seq(
           ReqSourceField()
         ),
@@ -131,6 +134,12 @@ class CUTE2TLImp(outer: Cute2TL) extends LazyModuleImp(outer) with CUTEImplParam
     tlABits.user.lift(MatrixKey).foreach { matrixKey =>
       matrixKey := Mux(isMatrixCread, "b11".U, "b01".U)
     }
+
+    tlABits.user.lift(MatrixReadOnceKey).foreach { hint =>
+      hint := mmuReqBits.ReadOnce && !mmuReqBits.RequestType_isWrite
+    }
+    assert(!mmuReq.valid || !mmuReqBits.ReadOnce || !mmuReqBits.RequestType_isWrite,
+      "ReadOnce must only mark matrix reads")
 
     tlABits.user.lift(AmeIndexKey).foreach { ameIndex =>
       ameIndex := mmuReqBits.RequestSourceID

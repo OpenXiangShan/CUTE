@@ -145,6 +145,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.AML_MicroTask_Config.MatrixRegTensor_M := 0.U
   io.AML_MicroTask_Config.MatrixRegTensor_K := 0.U
   io.AML_MicroTask_Config.Conherent := false.B
+  io.AML_MicroTask_Config.ReadOnce := false.B
   io.AML_MicroTask_Config.Is_Transpose := false.B
   io.AML_MicroTask_Config.MatrixRegId := 0.U
   io.AML_MicroTask_Config.PrefetchTaskId.foreach(_ := 0.U)
@@ -814,6 +815,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         io.AML_MicroTask_Config.PrefetchTaskId.foreach(_ := issueSlot.seqId)
         io.AML_MicroTask_Config.PrefetchStream.foreach(_ := MatrixPrefetchStream.a)
         io.AML_MicroTask_Config.Conherent := true.B
+        io.AML_MicroTask_Config.ReadOnce := issueLsu.readOnce
         io.AML_MicroTask_Config.Is_Transpose := issueLsu.transpose
         io.AML_MicroTask_Config.MicroTaskValid := true.B
         if (EnableDifftest) {

@@ -117,6 +117,8 @@ object Bundles {
   }
 
   class AmuLsuIO extends Bundle {
+    // Private mcfg bit 8, captured with this instruction.
+    val readOnce = Bool()
     // src/dest matrix register
     val ms        = UInt(4.W)         // 125 : 122
     // load(0)/store(1)

@@ -1237,6 +1237,7 @@ class AMLMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
     val PrefetchTaskId                    = Option.when(EnableMatrixPrefetch)(UInt(CuteMatrixTraceTag.taskIdWidth.W))
     val PrefetchStream                    = Option.when(EnableMatrixPrefetch)(UInt(CuteMatrixTraceTag.streamWidth.W))
 
+    val ReadOnce = Bool()
     val Conherent                           = (Bool())      //whether coherence is needed
     val Is_Transpose                        = (Bool())      //whether transpose is needed
 
@@ -1473,6 +1474,7 @@ class CMemoryLoaderMatrixRegIO(implicit p: Parameters) extends CuteBundle{
 
 class MMURequestIO(implicit p: Parameters) extends CuteBundle{
     val RequestAddr = UInt(MMUAddrWidth.W)
+    val ReadOnce = Bool()
     val RequestConherent = Bool()
     val RequestData = UInt(MMUDataWidth.W)
     val RequestSourceID = UInt(64.W)

@@ -119,6 +119,7 @@ class AMemoryLoader(emitDifftest: Boolean = true)(implicit p: Parameters) extend
     val K_Beat_Count = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val MatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val Conherent = RegInit(true.B)
+    val ReadOnce = RegInit(false.B)
     val Is_ZeroLoad = RegInit(false.B)
     val Is_FullLoad = RegInit(false.B)
     val PrefetchTaskId = Option.when(EnableMatrixPrefetch)(RegInit(0.U(MatrixPrefetchTagCodec.taskIdWidth.W)))
@@ -175,6 +176,7 @@ class AMemoryLoader(emitDifftest: Boolean = true)(implicit p: Parameters) extend
             PrefetchTaskId.zip(ConfigInfo.PrefetchTaskId).foreach { case (to, from) => to := from }
             PrefetchStream.zip(ConfigInfo.PrefetchStream).foreach { case (to, from) => to := from }
             Conherent := ConfigInfo.Conherent
+            ReadOnce := ConfigInfo.ReadOnce
             assert(!ConfigInfo.Is_Transpose, "AML transpose is disabled; use the standalone transpose engine")
             if(YJPAMLDebugEnable){
                 printf("[AML<%d>]AMemoryLoader Task Start, MatrixRegTensor_M:%d, MatrixRegTensor_K:%d, BaseVaddr:%x, Stride_M:%x, Is_ZeroLoad:%d, Is_FullLoad:%d\n",
@@ -243,6 +245,7 @@ class AMemoryLoader(emitDifftest: Boolean = true)(implicit p: Parameters) extend
                 Request.bits.RequestAddr := Tensor_Block_BaseAddr + RequestMatrixRegMIndex * ApplicationTensor_A_Stride_M + (CurrentLoaded_BlockTensor_K_Iter << log2Ceil(outsideDataWidthByte))
                 val sourceId = Mux(Conherent, io.LocalMMUIO.ConherentRequsetSourceID, io.LocalMMUIO.nonConherentRequsetSourceID)
                 Request.bits.RequestConherent := Conherent
+                Request.bits.ReadOnce := ReadOnce
                 Request.bits.RequestSourceID := sourceId.bits
                 Request.bits.RequestType_isWrite := false.B
                 Request.bits.UseAllocatedSourceID := true.B

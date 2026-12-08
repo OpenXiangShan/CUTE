@@ -266,6 +266,7 @@ trait HasTransposeLoadEngine { this: CuteModule =>
     val transpose = RegInit(false.B)
     val regId = Reg(UInt(ABMatrixRegIdWidth.W))
     val coherent = Reg(Bool())
+    val readOnce = Reg(Bool())
     val accepted = config.MicroTaskValid && config.MicroTaskReady
 
     normalConfig <> config
@@ -297,6 +298,7 @@ trait HasTransposeLoadEngine { this: CuteModule =>
       transpose := config.Is_Transpose
       regId := config.MatrixRegId
       coherent := config.Conherent
+      readOnce := config.ReadOnce
       when(config.Is_Transpose) {
         assert(app.dataType === ElementDataType.DataTypeWidth8 ||
           app.dataType === ElementDataType.DataTypeWidth16 ||
@@ -321,6 +323,7 @@ trait HasTransposeLoadEngine { this: CuteModule =>
         transReq.IsTranspose := true.B
         transReq.RequestAddr := req.bits.address
         transReq.RequestConherent := coherent
+        transReq.ReadOnce := readOnce
         transReq.RequestSourceID := (req.bits.row(bankBits - 1, 0) << bankOffset) |
           ((req.bits.row >> bankBits) << 1) | req.bits.slot
         transReq.RequestMask := Fill(MMUMaskWidth, true.B)
