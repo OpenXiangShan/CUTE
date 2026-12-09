@@ -767,6 +767,34 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     }
 
 
+    override protected def storeSourceId(memory: LocalMMUIO, lane: UInt, serial: UInt): UInt =
+        Cat(false.B, lane, serial(log2Ceil(AccMatrixRegBankNEntries) - 1, 0))
+
+    override protected def sendStoreLines(output: StoreOutput): Unit = {
+        import output._
+        val banks = AccMatrixRegNBanks
+        for (lane <- 0 until banks) {
+            val q = Module(new Queue(UInt(outsideDataWidth.W), 4)).suggestName(s"storeLane${lane}Queue")
+            q.io.enq.valid := enqueue(lane)
+            q.io.enq.bits := payload(lane)
+            assert(!q.io.enq.valid || q.io.enq.ready)
+            val row = RegInit(lane.U(MatrixRegMaxTensorDimBitSize.W))
+            val colBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+            val issued = RegInit(0.U(countWidth.W))
+            request(lane, lane.U((log2Ceil(banks) max 1).W), q.io.deq.bits, q.io.deq.valid, row, colBeat, issued)
+            q.io.deq.ready := working && memory.Request(lane).ready
+            advance(q.io.deq.fire, row, colBeat, lane)
+            when(init) { issued := 0.U }.elsewhen(q.io.deq.fire) { issued := issued + 1.U }
+            if (!AccStorer0DirectAckCountMode) {
+                val retired = RegInit(0.U(countWidth.W))
+                when(init) { retired := 0.U }.elsewhen(memory.Response(lane).fire) { retired := retired + 1.U }
+                assert(retired <= issued, "Unexpected routed ACC store acknowledgement")
+            }
+            // Reserve space for the synchronous read returning in this cycle.
+            space(lane) := (q.io.count +& q.io.enq.valid) < 4.U
+        }
+    }
+
     val storeDone = driveAccStore(
         false, memorystore_state === s_store_init, memorystore_state === s_store_working,
         IsStoreTranspose, StoreMatrixRegTensor_M, StoreMatrixRegTensor_N, StoreTensorBlockBaseAddr,

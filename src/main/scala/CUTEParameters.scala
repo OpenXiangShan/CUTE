@@ -282,6 +282,8 @@ final case class CuteProfile(
     s"Tensor_MN=$Tensor_MN must contain whole Matrix_MN=$Matrix_MN groups (positive powers of two)")
   require(Tensor_K > 0 && isPow2(Tensor_K) && Set(32, 64)(ReduceWidthByte) && Tensor_K % ReduceWidthByte == 0,
     s"Tensor_K=$Tensor_K must contain whole ReduceWidthByte=$ReduceWidthByte groups")
+  require(Tensor_MN % 128 == 0 && Tensor_K % 64 == 0 && Matrix_MN >= 4,
+    "TR geometry requires 128-row groups, whole 64-byte lines and at least four MTE rows")
   require(Seq(LLCSourceMaxNum, MemorysourceMaxNum, TrLoader0ReadFromMemoryFIFODepth,
     TrLoader1ReadFromMemoryFIFODepth, AccLoader0ReadFromMemoryFIFODepth).forall(n => n > 0 && isPow2(n)),
     "source table and loader FIFO depths must be positive powers of two")
@@ -341,7 +343,7 @@ object CuteProfile {
 
   val Default = CuteProfile(Matrix_MN = 8, ReduceWidthByte = 32,
     isa = CuteIsa.Int8Fp8Bf16.copy(enableInt4Int32 = true, enableFp16Fp32 = true, enableTf32Fp32 = true))
-  val Minimal = Default.copy(Tensor_MN = 64, Matrix_MN = 4, isa = CuteIsa.Int8Fp8Bf16)
+  val Minimal = Default.copy(Matrix_MN = 4, isa = CuteIsa.Int8Fp8Bf16)
   val Tiny = Minimal.copy(isa = CuteIsa.Fp8Bf16)
   private val eight = ParameterizedLoaderMode(8)
   val DefaultFullBandwidth = Default.copy(channels = LoaderBridgeChannelConfig(trLoader0 = eight, trLoader1 = eight,
@@ -459,7 +461,7 @@ object CuteParams {
         profile = baseParams.profile.copy(
             LLCSourceMaxNum = 64,
             MemorysourceMaxNum = 64,
-            Tensor_MN = 64,
+            Tensor_MN = 128,
             Tensor_K = 64,
             Matrix_MN = 4,
             ReduceWidthByte = 32,
@@ -480,7 +482,7 @@ object CuteParams {
         profile = baseParams.profile.copy(
             LLCSourceMaxNum = 64,
             MemorysourceMaxNum = 64,
-            Tensor_MN = 64,
+            Tensor_MN = 128,
             Tensor_K = 64,
             Matrix_MN = 4,
             ReduceWidthByte = 64,
@@ -493,7 +495,7 @@ object CuteParams {
         profile = baseParams.profile.copy(
             LLCSourceMaxNum = 64,
             MemorysourceMaxNum = 64,
-            Tensor_MN = 64,
+            Tensor_MN = 128,
             Tensor_K = 64,
             Matrix_MN = 4,
             ReduceWidthByte = 32,
@@ -522,13 +524,6 @@ object CuteParams {
         )
     )
 
-    def CUTE_64SCP(params: CuteParams) = params.copy(
-        profile = params.profile.copy(
-            Tensor_MN = 64,
-            Tensor_K = 64,
-        )
-    )
-
     def CUTE_32Tops_512SCP  = CUTE_512SCP(CUTE_32Tops)
     def CUTE_16Tops_512SCP  = CUTE_512SCP(CUTE_16Tops)
     def CUTE_8Tops_512SCP   = CUTE_512SCP(CUTE_8Tops)
@@ -541,10 +536,6 @@ object CuteParams {
     def CUTE_4Tops_128SCP   = CUTE_128SCP(CUTE_4Tops)
     def CUTE_2Tops_128SCP   = CUTE_128SCP(CUTE_2Tops)
     def CUTE_1Tops_128SCP   = CUTE_128SCP(CUTE_1Tops)
-    def CUTE_4Tops_64SCP    =  CUTE_64SCP(CUTE_4Tops)
-    def CUTE_2Tops_64SCP    =  CUTE_64SCP(CUTE_2Tops)
-    def CUTE_1Tops_64SCP    =  CUTE_64SCP(CUTE_1Tops)
-    def CUTE_05Tops_64SCP   =  CUTE_64SCP(CUTE_05Tops)
 
 
     def CUTE_4Tops_128SCP_debug   = CUTE_4Tops_128SCP.copy(
@@ -558,7 +549,7 @@ object CuteParams {
         profile = baseParams.profile.copy(
             LLCSourceMaxNum = 64,
             MemorysourceMaxNum = 64,
-            Tensor_MN = 64,
+            Tensor_MN = 128,
             Tensor_K = 64,
             Matrix_MN = 4,
             ReduceWidthByte = 32,
@@ -1323,40 +1314,11 @@ class MatrixRegLoaderWriteLane(addrWidth: Int, dataWidth: Int, maskWidth: Int)(i
     val ByteMask = Valid(UInt(maskWidth.W))
 }
 
-class TrLoaderWriteLane(implicit p: Parameters) extends CuteBundle {
-    val BankAddr = Valid(UInt(log2Ceil(TrMatrixRegBankNEntries).W))
-    val Data = Valid(UInt(TrMatrixRegEntryBitSize.W))
-    val NibbleMask = Valid(UInt((2 * TrMatrixRegEntryByteSize).W))
-}
-
-class TrLoadMatrixRegIO(implicit p: Parameters) extends CuteBundle{
-    // When MemLoader is working, active will be true.
-    // Otherwise, active will be false.
-    val active = Input(Bool())
-    val WriteRequest = Flipped(Vec(TrMatrixRegNBanks, Vec(2, new TrLoaderWriteLane)))
-    def BankAddr: Seq[Valid[UInt]] = WriteRequest.map(_(0).BankAddr)
-    def Data: Seq[Valid[UInt]] = WriteRequest.map(_(0).Data)
-    def NibbleMask: Seq[Valid[UInt]] = WriteRequest.map(_(0).NibbleMask)
-}
-
-class TrStoreMatrixRegReadIO(implicit p: Parameters) extends CuteBundle {
-  val readLanes = outsideDataWidthByte / TrMatrixRegEntryByteSize
-  require(readLanes == 1 || readLanes == 2)
-
-  val BankAddr = Flipped(DecoupledIO(Vec(
-    TrMatrixRegNBanks,
-    Vec(readLanes, UInt(log2Ceil(TrMatrixRegBankNEntries).W))
-  )))
-  val Data = Valid(Vec(
-    TrMatrixRegNBanks,
-    Vec(readLanes, UInt(TrMatrixRegEntryBitSize.W))
-  ))
-}
-
-class TrStoreIO(implicit p: Parameters) extends CuteBundle {
+class TrStoreIO(lanes: Int)(implicit p: Parameters) extends CuteBundle {
   val command = Flipped(Decoupled(new TrStoreCommand))
   val done = Decoupled(Bool())
-  val read = Flipped(new TrStoreMatrixRegReadIO)
+  val read = Decoupled(Vec(lanes, Valid(new TrLinePosition(Tensor_MN, Tensor_K))))
+  val result = Flipped(Decoupled(Vec(lanes, Valid(UInt(outsideDataWidth.W)))))
   val memory = Flipped(new LocalMMUIO)
   val regId = Output(UInt(TrMatrixRegIdWidth.W))
 }

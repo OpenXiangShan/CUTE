@@ -18,7 +18,7 @@ object TrMatrixStoreTestParams {
       perfDBHartID = 0)
     case CuteParamsKey => CuteParams(
       profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
-        Tensor_MN = 64,
+        Tensor_MN = 128,
         Tensor_K = 64,
         Matrix_MN = banks,
         ReduceWidthByte = entryBytes,
@@ -246,7 +246,8 @@ class CUTETopABCTestSpec extends AnyFlatSpec with ChiselScalatestTester {
 class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
   behavior of "CUTE A/B matrix-register store integration"
 
-  for (loaderConfig <- Seq("TL0LTL1LAL0LTS0LAS0L", "TL04TL14AL01TS01AS01", "TL0LTL14AL01TS02AS01")) {
+  for (loaderConfig <- Seq("TL0LTL1LAL0LTS0LAS0L", "TL04TL14AL01TS01AS01", "TL0LTL14AL01TS02AS01",
+    "TL08TL18AL08TS08AS08")) {
     it should s"round-trip A/B whole images and transpose through $loaderConfig" in {
       implicit val p: Parameters = new Config((_, _, _) => {
         case PerfCounterOptionsKey => PerfCounterOptions(
@@ -333,6 +334,10 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
         for ((transpose, base, rows, columns, width) <- typedStores) {
           commands.enqueue(1 -> lsu(1, true, true, transpose, base, columns, width, rows))
         }
+        // Zero a known nonzero image, then immediately store the entire TR.
+        val zeroOutput = 0x801d0000L
+        commands.enqueue(3 -> ((BigInt(1) << 9) | (BigInt("1101110", 2) << 2)))
+        commands.enqueue(1 -> lsu(1, true, true, false, zeroOutput))
         commands.enqueue(2 -> BigInt(0))
         val expected = mutable.Map.empty[Long, BigInt]
         for ((base, reg) <- Seq(outputA -> 0, outputB -> 1); row <- 0 until 128) {
@@ -353,6 +358,7 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
             })
           }
         }
+        for (row <- 0 until 128) expected(zeroOutput + row * 64) = BigInt(0)
         case class Response(id: BigInt, data: BigInt, due: Int)
         val queued = Array.fill(8)(mutable.Queue.empty[Response])
         val held = Array.fill[Option[Response]](8)(None)
@@ -362,7 +368,7 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
         var loads = 0
         var storesDone = 0
         var concurrentALoad = false
-        var ackOutsideQuota = false
+        val ackLanes = mutable.Set.empty[Int]
         val storeChannels = dut.TrStorer0RequestChannelCount
         while (!release && cycle < 12000) {
           // Present the independent load after a store has started. Dynamic FU
@@ -373,13 +379,27 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
           if (commands.nonEmpty) {
             dut.io.ctrl2top.amuCtrl.bits.op.poke(commands.front._1.U)
             dut.io.ctrl2top.amuCtrl.bits.data.poke(commands.front._2.U)
-            if (!waitForStore && dut.io.ctrl2top.amuCtrl.ready.peek().litToBoolean) commands.dequeue()
+
           }
+          // All inputs must settle before observing any transfers on this edge:
+          // lanes interact through arbitration and the response bridge.
+          for (lane <- 0 until 8) {
+            dut.io.mmu2llc.Request(lane).ready.poke(((cycle + lane) % 5 != 0).B)
+            if (held(lane).isEmpty && queued(lane).headOption.exists(_.due <= cycle)) {
+              held(lane) = Some(queued(lane).dequeue())
+            }
+            val response = dut.io.mmu2llc.Response(lane)
+            response.valid.poke(held(lane).nonEmpty.B)
+            held(lane).foreach { item =>
+              response.bits.ReseponseSourceID.poke(item.id.U)
+              response.bits.ReseponseData.poke(item.data.U)
+            }
+          }
+          if (commands.nonEmpty && !waitForStore && dut.io.ctrl2top.amuCtrl.ready.peek().litToBoolean) commands.dequeue()
           for (lane <- 0 until 8) {
             val request = dut.io.mmu2llc.Request(lane)
-            val ready = (cycle + lane) % 5 != 0
-            request.ready.poke(ready.B)
-            if (request.valid.peek().litToBoolean && ready) {
+            val response = dut.io.mmu2llc.Response(lane)
+            if (request.valid.peek().litToBoolean && request.ready.peek().litToBoolean) {
               val id = request.bits.RequestSourceID.peek().litValue
               val address = request.bits.RequestAddr.peek().litValue.toLong
               val write = request.bits.RequestType_isWrite.peek().litToBoolean
@@ -404,33 +424,27 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
               queued(responseLane).enqueue(Response(
                 id, data, cycle + (if (write) 17 else 3)))
             }
-            if (held(lane).isEmpty && queued(lane).headOption.exists(_.due <= cycle)) {
-              held(lane) = Some(queued(lane).dequeue())
-            }
-            val response = dut.io.mmu2llc.Response(lane)
-            response.valid.poke(held(lane).nonEmpty.B)
-            held(lane).foreach { item =>
-              response.bits.ReseponseSourceID.poke(item.id.U)
-              response.bits.ReseponseData.poke(item.data.U)
-            }
             if (held(lane).nonEmpty && response.ready.peek().litToBoolean) {
-              if ((held(lane).get.id & 7) == 6 && lane >= storeChannels) ackOutsideQuota = true
+              if ((held(lane).get.id & 7) == 6) ackLanes += lane
               held(lane) = None
             }
           }
           if (dut.io.perf.memEvents(3).peek().litValue != 0) storesDone += 1
           release = dut.io.ctrl2top.mrelease.valid.peek().litToBoolean
           if (release) {
-            assert(commands.isEmpty && seen.size == expected.size && loads == 384 && storesDone == 4 + typedStores.size)
+            assert(commands.isEmpty && seen.size == expected.size && loads == 384 && storesDone == 5 + typedStores.size)
             assert(queued.forall(_.isEmpty) && held.forall(_.isEmpty),
               "release preceded memory drain")
           }
           dut.clock.step()
           cycle += 1
         }
-        assert(release, "CUTE A/B matrix-store integration timed out")
+        assert(release, s"CUTE timed out: remaining commands=${commands.size}, loads=$loads/384, " +
+          s"writes=${seen.size}/${expected.size}, finished stores=$storesDone, " +
+          s"queued responses=${queued.map(_.size).mkString(",")}, held=${held.toSeq}")
         assert(concurrentALoad, "TR load did not make progress while trStorer0 was active")
-        assert(ackOutsideQuota, "fixture did not exercise ACK reception outside request quota")
+        if (storeChannels == 8) assert(ackLanes == (0 until 8).toSet, "full width must exercise every ACK lane")
+        else assert(ackLanes.exists(_ >= storeChannels), "fixture did not exercise ACK reception outside request quota")
         dut.io.ctrl2top.amuCtrl.valid.poke(false.B)
         dut.io.mmu2llc.Response.foreach(_.valid.poke(false.B))
         dut.clock.step(4)
@@ -446,32 +460,34 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
   }
 }
 
-/** Exercise the store backend and real parity SRAMs without the compute array. */
+/** Exercise the selected production storer and XOR SRAMs without the compute array. */
 class TrStorerBackendHarness(channels: Option[Int])(implicit p: Parameters) extends CuteModule {
+  private val lanes = channels.getOrElse(1)
   val io = IO(new Bundle {
     val command = Flipped(Decoupled(new TrStoreCommand))
     val done = Decoupled(Bool())
     val memory = Flipped(new LocalMMUIO)
-    val load = new TrLoadMatrixRegIO
+    val load = Flipped(Decoupled(new TrLineWrite(Tensor_MN, Tensor_K, outsideDataWidthByte)))
     val readFire = Output(Bool())
-    val readAddresses = Output(Vec(TrMatrixRegNBanks,
-      Vec(outsideDataWidthByte / TrMatrixRegEntryByteSize, UInt(log2Ceil(TrMatrixRegBankNEntries).W))))
   })
-  val store = channels match {
-    case Some(count) => Module(new MultiChannelTrStorer(count, "backend_test")).io
-    case None => Module(new TrStorerLegacy).io
-  }
-  val register = Module(new TrMatrixReg(0))
+  val store = Module(new TrStorer0Wrapper("backend_test")).io
+  val register = Module(new TrXorArray)
+  val writer = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, 1, beatBytes = outsideDataWidthByte))
+  val reader = Module(new TrLineReadRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, lanes, outsideDataWidthByte))
+  writer.io.enable := true.B
+  writer.io.heads.head <> io.load
+  register.io.write := writer.io.writes
+  register.io.compute.BankAddr.valid := false.B
+  register.io.compute.BankAddr.bits := 0.U.asTypeOf(register.io.compute.BankAddr.bits)
+  reader.io.enable := !writer.io.writes.map(_.valid).reduce(_ || _)
+  reader.io.words := register.io.result
+  register.io.read := reader.io.reads
+  reader.io.request <> store.read
+  store.result <> reader.io.response
   store.command <> io.command
   store.done <> io.done
   store.memory <> io.memory
-  register.io.MatrixRegIO.FromMemoryLoader <> io.load
-  register.io.MatrixRegIO.FromDataController.BankAddr.valid := false.B
-  register.io.MatrixRegIO.FromDataController.BankAddr.bits :=
-    0.U.asTypeOf(register.io.MatrixRegIO.FromDataController.BankAddr.bits)
-  register.io.MatrixRegIO.FromStore <> store.read
-  io.readFire := store.read.BankAddr.fire
-  io.readAddresses := store.read.BankAddr.bits
+  io.readFire := store.read.fire
 }
 
 class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
@@ -480,11 +496,12 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
   for ((tensorRows, banks, entryBytes, channels, tensorBytes) <- Seq(
     (128, 8, 32, Some(4), 128), (128, 8, 32, Some(8), 128), (128, 4, 32, Some(2), 128),
     (128, 4, 64, None, 128), (128, 4, 64, Some(4), 128),
-    (8, 4, 32, None, 128), (8, 4, 32, Some(2), 128),
+    (128, 4, 32, None, 128), (256, 4, 32, Some(2), 128),
     (128, 8, 32, None, 64), (128, 8, 32, Some(1), 64), (128, 8, 32, Some(2), 64),
-    (128, 8, 32, Some(8), 64))) {
+    (128, 8, 32, Some(8), 64));
+       beatBytes <- (if (entryBytes == 32 && tensorBytes == 64 && Set("L", "8")(channels.fold("L")(_.toString))) Seq(32, 64) else Seq(64))) {
     val mode = channels.map(_.toString).getOrElse("L")
-    it should s"preserve data, paired reads and ACK drain with $banks banks, $entryBytes bytes, TS0$mode, $tensorRows rows, K$tensorBytes" in {
+    it should s"preserve data, aligned group reads and ACK drain with $banks banks, $entryBytes bytes, TS0$mode, $tensorRows rows, K$tensorBytes, ${beatBytes}B bus" in {
       implicit val p: Parameters = new Config((_, _, _) => {
         case CuteParamsKey => CuteParams(
           profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
@@ -494,7 +511,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
             ReduceWidthByte = entryBytes,
             Debug = CuteDebugParams.NoDebug
           ).withChannels(s"TL0LTL1LAL0LTS0${mode}AS0L"),
-          L2NBanks = banks,
+          outsideDataWidth = 8 * beatBytes, L2NBanks = banks,
           EnableDifftest = false
         )
       })
@@ -509,7 +526,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
         dut.io.command.bits.widths.poke(0.U)
         dut.io.command.bits.transpose.poke(false.B)
         dut.io.done.ready.poke(false.B)
-        dut.io.load.active.poke(false.B)
+        dut.io.load.valid.poke(false.B)
         dut.io.memory.ConherentRequsetSourceID.valid.poke(false.B)
         dut.io.memory.ConherentRequsetSourceID.bits.poke(0.U)
         dut.io.memory.nonConherentRequsetSourceID.valid.poke(false.B)
@@ -520,15 +537,6 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
           dut.io.memory.Response(bank).bits.ReseponseData.poke(0.U)
           dut.io.memory.Response(bank).bits.ReseponseSourceID.poke(0.U)
           dut.io.memory.Response(bank).bits.ReseponseConherent.poke(true.B)
-          for (lane <- 0 until 2) {
-            val write = dut.io.load.WriteRequest(bank)(lane)
-            write.BankAddr.valid.poke(false.B)
-            write.BankAddr.bits.poke(0.U)
-            write.Data.valid.poke(false.B)
-            write.Data.bits.poke(0.U)
-            write.NibbleMask.valid.poke(false.B)
-            write.NibbleMask.bits.poke(0.U)
-          }
         }
         dut.reset.poke(true.B)
         dut.clock.step(2)
@@ -538,29 +546,19 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
         def packed(bytes: Seq[Int]): BigInt = bytes.zipWithIndex.foldLeft(BigInt(0)) {
           case (value, (byte, index)) => value | (BigInt(byte) << (8 * index))
         }
-        val entriesPerRow = tensorBytes / entryBytes
-        dut.io.load.active.poke(true.B)
-        for (rowGroup <- 0 until tensorRows / banks; entry <- 0 until entriesPerRow by 2) {
-          for (bank <- 0 until banks; lane <- 0 until 2) {
-            val write = dut.io.load.WriteRequest(bank)(lane)
-            write.BankAddr.valid.poke(true.B)
-            write.BankAddr.bits.poke((rowGroup * entriesPerRow + entry + lane).U)
-            write.Data.valid.poke(true.B)
-            write.Data.bits.poke(packed((0 until entryBytes).map { byte =>
-              sourceByte(rowGroup * banks + bank, (entry + lane) * entryBytes + byte)
-            }).U)
-            write.NibbleMask.valid.poke(true.B)
-            write.NibbleMask.bits.poke(((BigInt(1) << (2 * entryBytes)) - 1).U)
-          }
+        val line = dut.io.load
+        line.bits.position.transpose.poke(false.B)
+        line.bits.position.sew.poke(0.U)
+        line.bits.mask.poke(((BigInt(1) << (2 * beatBytes)) - 1).U)
+        line.valid.poke(true.B)
+        for (row <- 0 until tensorRows; offset <- 0 until tensorBytes by beatBytes) {
+          line.bits.position.row.poke(row.U)
+          line.bits.position.column.poke((2 * offset).U)
+          line.bits.data.poke(packed((offset until offset + beatBytes).map(sourceByte(row, _))).U)
+          line.ready.expect(true.B)
           dut.clock.step()
         }
-        dut.io.load.active.poke(false.B)
-        dut.io.load.WriteRequest.foreach(_.foreach { write =>
-          write.BankAddr.valid.poke(false.B)
-          write.Data.valid.poke(false.B)
-          write.NibbleMask.valid.poke(false.B)
-        })
-        val readLanes = 64 / entryBytes
+        line.valid.poke(false.B)
         val quota = channels.getOrElse(1)
         var totalWrites = 0
         var totalReads = 0
@@ -575,7 +573,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
             (true, width, tensorRows, tensorBytes >> width)
           }).distinct.filter { case (_, width, rows, columns) =>
             rows <= tensorRows && columns * (1 << width) <= tensorBytes &&
-              rows * (1 << width) % 64 == 0
+              rows * (1 << width) % beatBytes == 0
           }
         val packedTransposeCases = if (tensorRows >= 128)
           Seq(1, 3, 2 * entryBytes + 1, 2 * tensorBytes).distinct.map(k => (true, 7, 128, k))
@@ -600,8 +598,8 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
             case 2 => (BigInt(1) << 54) - 64
           }
           val addressMask = (BigInt(1) << 64) - 1
-          val expected = (for (row <- 0 until outputRows; offset <- 0 until outputRowBytes by 64) yield {
-            val data = packed((offset until offset + 64).map { byte =>
+          val expected = (for (row <- 0 until outputRows; offset <- 0 until outputRowBytes by beatBytes) yield {
+            val data = packed((offset until offset + beatBytes).map { byte =>
               if (transpose && width == 7) {
                 def nibble(r: Int): Int = (sourceByte(r, row / 2) >> (4 * (row % 2))) & 15
                 nibble(2 * byte) | (nibble(2 * byte + 1) << 4)
@@ -620,7 +618,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
           dut.io.command.valid.poke(true.B)
           dut.clock.step()
           dut.io.command.valid.poke(false.B)
-          assert(expected.size == outputRows * (outputRowBytes / 64), "test addresses overlap after wrapping")
+          assert(expected.size == outputRows * (outputRowBytes / beatBytes), "test addresses overlap after wrapping")
           val schedule = mutable.ArrayBuffer.empty[(Int, Int, BigInt)]
           val seen = mutable.Set.empty[BigInt]
           val replies = mutable.ArrayBuffer.empty[BigInt]
@@ -632,25 +630,10 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
             // Rewriting the original entry stalls SRAM reads without changing
             // the oracle. Precomputed addresses must survive these write cycles.
             val injectWrite = cycles % 13 == 0
-            dut.io.load.active.poke(injectWrite.B)
-            val stallWrite = dut.io.load.WriteRequest(0)(0)
-            stallWrite.BankAddr.valid.poke(injectWrite.B)
-            stallWrite.BankAddr.bits.poke(0.U)
-            stallWrite.Data.valid.poke(injectWrite.B)
-            stallWrite.Data.bits.poke(packed((0 until entryBytes).map(sourceByte(0, _))).U)
-            stallWrite.NibbleMask.valid.poke(injectWrite.B)
-            stallWrite.NibbleMask.bits.poke(((BigInt(1) << (2 * entryBytes)) - 1).U)
-            if (injectWrite) dut.io.readFire.expect(false.B)
-            if (dut.io.readFire.peek().litToBoolean) {
-              schedule += ((cycles, -1, BigInt(0)))
-              reads += 1
-              if (readLanes == 2) {
-                dut.io.readAddresses.foreach { addresses =>
-                  val first = addresses(0).peek().litValue
-                  assert(addresses(1).peek().litValue == first + 1, "store did not read both parity SRAMs")
-                }
-              }
-            }
+            line.valid.poke(injectWrite.B)
+            line.bits.position.row.poke(0.U)
+            line.bits.position.column.poke(0.U)
+            line.bits.data.poke(packed((0 until beatBytes).map(sourceByte(0, _))).U)
             // Return earlier requests while newer requests are being accepted,
             // but retain ACKs for the final drain check. Numeric ACKs may use any lane.
             dut.io.memory.Response.foreach(_.valid.poke(false.B))
@@ -678,7 +661,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
               if (valid && ready) {
                 request.bits.RequestType_isWrite.expect(true.B)
                 request.bits.RequestConherent.expect(true.B)
-                request.bits.RequestMask.expect(((BigInt(1) << 64) - 1).U)
+                request.bits.RequestMask.expect(((BigInt(1) << beatBytes) - 1).U)
                 assert(expected.get(current._2).contains(current._3),
                   s"bad data: transpose=$transpose width=$width address=${current._2}")
                 assert(seen.add(current._2), "duplicate store request")
@@ -686,24 +669,18 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
                 replies += current._1
               }
             }
+            // Sample the transfer after all ready/valid inputs for this edge are driven.
+            if (injectWrite) dut.io.readFire.expect(false.B)
+            if (dut.io.readFire.peek().litToBoolean) {
+              schedule += ((cycles, -1, BigInt(0)))
+              reads += 1
+            }
             dut.clock.step()
             cycles += 1
           }
-          dut.io.load.active.poke(false.B)
-          val stallWrite = dut.io.load.WriteRequest(0)(0)
-          stallWrite.BankAddr.valid.poke(false.B)
-          stallWrite.Data.valid.poke(false.B)
-          stallWrite.NibbleMask.valid.poke(false.B)
+          dut.io.load.valid.poke(false.B)
           assert(seen.toSet == expected.keySet, "store did not emit the complete tile")
-          val expectedReads = if (!transpose) {
-            ((rows + banks - 1) / banks) * (rowBytes / 64)
-          } else {
-            val entryRows = if (width == 7) 2 * entryBytes else entryBytes / elementBytes
-            val groups = (0 until columns by entryRows * readLanes).map { start =>
-              (math.min(entryRows, columns - start) + banks - 1) / banks
-            }.sum
-            groups * (outputRowBytes / 64) * (if (width == 7) 128 / banks else 64 / (banks * elementBytes))
-          }
+          val expectedReads = ((outputRows + quota - 1) / quota) * (outputRowBytes / beatBytes)
           assert(reads == expectedReads, s"SRAM read count $reads != $expectedReads")
           totalReads += reads
           totalWrites += seen.size
