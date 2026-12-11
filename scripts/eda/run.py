@@ -264,7 +264,7 @@ def make_group_readable(directory):
 
 def evaluate(
     analysis, checkout, profile_dir, cache, results, *,
-    clock_period_ps=None, setup_uncertainty_ps=None, group_readable=False,
+    difftest_checkout=None, clock_period_ps=None, setup_uncertainty_ps=None, group_readable=False,
 ):
     if clock_period_ps is not None and (
         analysis != "timing" or not math.isfinite(clock_period_ps) or clock_period_ps < MIN_CLOCK_PERIOD_PS
@@ -293,10 +293,10 @@ def evaluate(
         if not isinstance(profile[field], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile[field]):
             raise ValueError(f"Invalid profile field {field}")
 
-    difftest = Path(profile["difftest_checkout"]).resolve()
+    difftest = (difftest_checkout or Path(profile["difftest_checkout"])).resolve()
     difftest_sha = git(difftest, "rev-parse", "HEAD")
-    if difftest_sha != profile["difftest_commit"] or git(difftest, "status", "--porcelain", "--untracked-files=all"):
-        raise ValueError("The difftest checkout must be clean and match difftest_commit")
+    if git(difftest, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("The difftest checkout must be clean")
 
     if analysis == "power":
         require_tool("pt_shell")
@@ -361,6 +361,7 @@ def main():
     parser.add_argument("analysis", choices=("timing", "power"))
     for argument in ("checkout", "profile", "cache", "results"):
         parser.add_argument(argument, type=lambda value: Path(value).resolve())
+    parser.add_argument("--difftest-checkout", type=Path, help="use this difftest checkout instead of the profile path")
     parser.add_argument(
         "--clock-period-ps", type=float,
         help=f"override the timing clock period ({MIN_CLOCK_PERIOD_PS:g} ps or longer)",
@@ -372,6 +373,7 @@ def main():
     os.umask(0o027 if args.group_readable else 0o077)
     summary = evaluate(
         args.analysis, args.checkout, args.profile, args.cache, args.results,
+        difftest_checkout=args.difftest_checkout,
         clock_period_ps=args.clock_period_ps, setup_uncertainty_ps=args.setup_uncertainty_ps,
         group_readable=args.group_readable,
     )

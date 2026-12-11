@@ -25,6 +25,10 @@ on:
       revision:
         description: Full CUTE commit SHA on master (leave blank to evaluate the dispatch commit)
         type: string
+      difftest_revision:
+        description: Difftest master or a full commit SHA reachable from master
+        type: string
+        default: master
 
 permissions:
   contents: read
@@ -51,6 +55,7 @@ jobs:
           CLOCK_PERIOD_PS: ${{ inputs.clock_period_ps }}
           SETUP_UNCERTAINTY_PS: ${{ inputs.setup_uncertainty_ps }}
           REVISION: ${{ inputs.revision }}
+          DIFFTEST_REVISION: ${{ inputs.difftest_revision }}
         run: |
           umask 027
           eda_root=/nfs/home/cirunner/ci-runner-cute
@@ -92,10 +97,32 @@ jobs:
           # Reset the submodule worktrees but keep their Git objects in .git/modules.
           git submodule deinit --force --all
 
+          difftest_revision="${DIFFTEST_REVISION:-master}"
+          difftest_checkout="$driver/difftest"
+          depth_args=()
+          if [[ "$difftest_revision" == master ]]; then
+            depth_args+=(--depth=1)
+          elif [[ ! "$difftest_revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Use master or a full difftest commit SHA."
+            exit 1
+          fi
+          git init -q "$difftest_checkout"
+          git -C "$difftest_checkout" fetch --no-tags --no-recurse-submodules "${depth_args[@]}" \
+            https://github.com/OpenXiangShan/difftest.git refs/heads/master
+          if [[ "$difftest_revision" == master ]]; then
+            difftest_revision=$(git -C "$difftest_checkout" rev-parse FETCH_HEAD)
+          fi
+          if ! git -C "$difftest_checkout" merge-base --is-ancestor "$difftest_revision^{commit}" FETCH_HEAD 2>/dev/null; then
+            echo "::error::Use a commit SHA reachable from difftest master."
+            exit 1
+          fi
+          git -C "$difftest_checkout" checkout --detach "$difftest_revision"
+
           driver_log="$run_dir/driver.log"
           if ! bash "$launcher" python3 "$driver/scripts/eda/run.py" \
               "$ANALYSIS" "$GITHUB_WORKSPACE" "$profile" \
               "$state/netlists" "$run_dir/results" --group-readable \
+              --difftest-checkout "$difftest_checkout" \
               --github-summary "$GITHUB_STEP_SUMMARY" "${clock_args[@]}" 2>&1 | tee "$driver_log"; then
             echo "::error::EDA evaluation failed. See $driver_log"
             exit 1
