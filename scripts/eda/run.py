@@ -295,8 +295,8 @@ def evaluate(
 
     difftest = Path(profile["difftest_checkout"]).resolve()
     difftest_sha = git(difftest, "rev-parse", "HEAD")
-    if difftest_sha != profile["difftest_commit"] or git(difftest, "status", "--porcelain", "--untracked-files=all"):
-        raise ValueError("The difftest checkout must be clean and match difftest_commit")
+    if git(difftest, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("The difftest checkout must be clean")
 
     if analysis == "power":
         require_tool("pt_shell")

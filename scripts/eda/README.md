@@ -54,15 +54,14 @@ run it clears the submodule working trees and keeps their Git objects in
 
 Provide these files in the profile directory.
 
-- `profile.json` contains `id`, `corner`, `toolset_id`, `clock_ns`,
-  `difftest_checkout`, and `difftest_commit`. Use a positive clock period in
-  ns for power and local runs without a period override. Use a dedicated clean
-  difftest checkout at the specified full SHA. Give each tool and standard-cell
+- `profile.json` contains `id`, `corner`, `toolset_id`, `clock_ns`, and
+  `difftest_checkout`. Use a positive clock period in ns for power and local
+  runs without a period override. Point `difftest_checkout` at a dedicated
+  clean Git checkout. The driver uses its current HEAD and records that SHA
+  in the summary and the netlist cache key. Give each tool and standard-cell
   library bundle a distinct `toolset_id`. For power runs, also identify the
   SRAM library and simulation model bundle.
   Change that ID when referenced library, model, Tcl or tool content changes.
-  The initial standalone `TestTop` build was verified with difftest
-  `e84e4f900ad280f76fc49c38bd98a350de168621`.
 - `libraries.tcl` sets up the standard-cell libraries for Design Compiler
   and PrimeTime. Use timing units of ns. Timing and area runs do not require
   SRAM libraries.
