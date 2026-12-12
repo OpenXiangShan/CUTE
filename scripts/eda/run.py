@@ -378,16 +378,6 @@ def evaluate(
         make_group_readable(results)
     return summary
 
-
-def write_github_summary(path, summary):
-    # The runner report can contain site metadata. Only publish approved fields.
-    with path.open("a", encoding="utf-8") as output:
-        output.write("## CUTE EDA evaluation\n\n")
-        for name, value in summary.items():
-            if name in GITHUB_SUMMARY_FIELDS or GITHUB_POWER_FIELD.fullmatch(name):
-                output.write(f"- **{name}** · {value}\n")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("analysis", choices=("timing", "power"))
@@ -410,7 +400,12 @@ def main():
         group_readable=args.group_readable,
     )
     if args.github_summary is not None:
-        write_github_summary(args.github_summary, summary)
+        # The runner report can contain site metadata. Only publish approved fields.
+        with args.github_summary.open("a", encoding="utf-8") as output:
+            output.write("## CUTE EDA evaluation\n\n")
+            for name, value in summary.items():
+                if name in GITHUB_SUMMARY_FIELDS or GITHUB_POWER_FIELD.fullmatch(name):
+                    output.write(f"- **{name}** · {value}\n")
 
 
 if __name__ == "__main__":
