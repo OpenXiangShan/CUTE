@@ -795,11 +795,12 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
         }
     }
 
-    val storeDone = driveAccStore(
+    val (storeDone, sourceReleased) = driveAccStore(
         false, memorystore_state === s_store_init, memorystore_state === s_store_working,
         IsStoreTranspose, StoreMatrixRegTensor_M, StoreMatrixRegTensor_N, StoreTensorBlockBaseAddr,
         ApplicationTensor_D_Stride_M, IsStoreConherent, StoreTraceTag, io.ToMatrixRegIO, io.StoreLocalMMUIO, HasScarhpadRead
     )
+    io.ConfigInfo.StoreSourceReleased := sourceReleased
     when(memorystore_state === s_store_init) { memorystore_state := s_store_working }
     when(storeDone) { memorystore_state := s_store_end }
     when(memorystore_state === s_store_end) {

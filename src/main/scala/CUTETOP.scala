@@ -526,6 +526,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     CDC.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
 
     trStorer0.io.command <> TaskCtrl.io.trStorer0.command
+    TaskCtrl.io.trStorer0.sourceReleased := trStorer0.io.sourceReleased
     trStorer0.io.done <> TaskCtrl.io.trStorer0.done
     connectLoaderRequests(trStorer0.io.memory, MMU.io.trStorer0Memory, TrMatrixRegNBanks)
     if (TrStorer0UseLegacyLoader) {

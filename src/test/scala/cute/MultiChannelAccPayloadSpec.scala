@@ -79,9 +79,14 @@ class MultiChannelAccPayloadSpec extends AnyFlatSpec with ChiselScalatestTester 
         var held = Option.empty[(BigInt, BigInt, BigInt)]
         val beats = cols / elementsPerBeat
         val release = 80
+        var sourceReleased = false
         var cycle = 0
         while (seen.size < rows * beats && cycle < 400) {
           dut.io.ConfigInfo.StoreMicroTaskEndValid.expect(false.B)
+          // Each full beat needs two paired reads. A stalled lane still owns its source.
+          val allReadsIssued = reads(0) == ((rows + banks - 1) / banks) * beats * 2
+          dut.io.ConfigInfo.StoreSourceReleased.expect((allReadsIssued && !sourceReleased).B)
+          sourceReleased = allReadsIssued
           dut.io.ToMatrixRegIO.StoreReadWriteResponse.poke((1 << MatrixRegTaskType.ReadFromMemoryLoaderIndex).U)
           for (bank <- 0 until banks; slot <- 0 until 2) {
             val response = port.ReadResponseData(bank)(slot)
@@ -134,13 +139,14 @@ class MultiChannelAccPayloadSpec extends AnyFlatSpec with ChiselScalatestTester 
           dut.clock.step()
           cycle += 1
         }
-        assert(seen.size == rows * beats)
+        assert(seen.size == rows * beats && sourceReleased)
         // Hold the oldest request until every other acknowledgement has been accepted.
         for (((lane, source), index) <- pending.reverse.zipWithIndex) {
           if (index == pending.size - 1) {
             for (_ <- 0 until 5) { dut.io.ConfigInfo.StoreMicroTaskEndValid.expect(false.B); dut.clock.step() }
           }
           dut.io.ConfigInfo.StoreMicroTaskEndValid.expect(false.B)
+          dut.io.ConfigInfo.StoreSourceReleased.expect(false.B)
           val ack = mmu.Response(lane)
           ack.valid.poke(true.B)
           ack.bits.ReseponseSourceID.poke(source.U)
