@@ -67,69 +67,6 @@ class VerilogModuleGenerator(object):
     return f"\nmodule {self.name}(\n  {ports}\n);\n\n{body}\nendmodule"
 
 
-class Reshaper(object):
-  def __init__(self, before, after):
-    # print(before, after)
-    self.conf = before
-    self.new_conf = after
-    assert(self.conf[-1] == ['write', 'read'])
-    assert(self.new_conf[-1] == ['mwrite', 'read'])
-
-  def generate(self, mem):
-    (name, width, depth, mask_gran, mask_seg, _) = self.conf
-    (new_name, new_width, new_depth, new_mask_gran, new_mask_seg, _) = self.new_conf
-    addr_bits = math.log2(depth)
-    ways = new_width // width
-    ways_bits = int(math.log2(ways))
-    mem.add_decl_wire(new_width, "data_read")
-    mem.add_decl_wire(new_width, "data_write")
-    mem.add_combinational(f"assign data_write = ")
-    sels = [f"{f'(write_way_index == {w}) ?' if w != ways-1 else ''} ({{{new_width-width}'h0, W0_data}} << {width*w})" for w in range(ways)]
-    mem.add_combinational(":\n    ".join(sels) + ";")
-    mem.add_decl_wire(ways_bits, "read_way_index")
-    mem.add_combinational(f"assign read_way_index = R0_addr[{ways_bits-1}:0];")
-    mem.add_decl_wire(ways_bits, "write_way_index")
-    mem.add_combinational(f"assign write_way_index = W0_addr[{ways_bits-1}:0];")
-    mem.add_combinational(f"{new_name} array (")
-    mem.add_combinational(f"  .W0_clk(W0_clk),")
-    mem.add_combinational(f"  .W0_addr(W0_addr[{new_width-1}:{ways_bits}]),")
-    mem.add_combinational(f"  .W0_en(W0_en),")
-    mem.add_combinational(f"  .W0_data(data_write),")
-    mem.add_combinational(f"  .W0_mask({ways}'h1 << write_way_index),")
-    mem.add_combinational(f"  .R0_clk(R0_clk),")
-    mem.add_combinational(f"  .R0_addr(R0_addr[{new_width-1}:{ways_bits}]),")
-    mem.add_combinational(f"  .R0_en(R0_en),")
-    mem.add_combinational(f"  .R0_data(data_read)")
-    mem.add_combinational(f");")
-    mem.add_combinational(f"assign R0_data = ")
-    sels = [f"{f'(read_way_index == {w}) ?' if w != ways-1 else ''} data_read[{width*(w+1)-1}:{width*w}]" for w in range(ways)]
-    mem.add_combinational(":\n    ".join(sels) + ";")
-
-
-class Spliter(object):
-  def __init__(self, before, after):
-    # print(before, after)
-    self.conf = before
-    self.new_conf = after
-    assert(self.conf[-1] == ['mrw'])
-    assert(self.new_conf[-1] == ['rw'])
-
-  def generate(self, mem):
-    (name, width, depth, mask_gran, mask_seg, _) = self.conf
-    (new_name, new_width, new_depth, new_mask_gran, new_mask_seg, _) = self.new_conf
-    assert(depth == new_depth)
-    ways = width // new_width
-    for i in range(ways):
-      data_slice = f"[{new_width*(i+1)-1}:{new_width*i}]"
-      mem.add_combinational(f"{new_name} array_{i} (")
-      mem.add_combinational(f"  .RW0_clk(RW0_clk),")
-      mem.add_combinational(f"  .RW0_addr(RW0_addr),")
-      mem.add_combinational(f"  .RW0_en(RW0_en),")
-      mem.add_combinational(f"  .RW0_wmode(RW0_wmode && RW0_wmask[{i}]),")
-      mem.add_combinational(f"  .RW0_wdata(RW0_wdata{data_slice}),")
-      mem.add_combinational(f"  .RW0_rdata(RW0_rdata{data_slice})")
-      mem.add_combinational(f");")
-
 class SRAM(object):
   def __init__(self, line):
     self.parse_line(line)
@@ -335,94 +272,11 @@ class SRAM(object):
     return mem.generate(body="" if blackbox else None)
 
 
-class SRAM_TSMC28(SRAM):
-  def __init__(self, line):
-    super().__init__(line)
-    self.sub_srams = []
-    if self.__check_subsrams():
-      print(line.strip())
-
-  def __check_subsrams(self):
-    need_split = self.__split()
-    need_reshape  = self.__reshape()
-    assert(not (need_split and need_reshape))
-    return not need_split and not need_reshape
-
-  def __split(self):
-    (name, width, depth, mask_gran, mask_seg, ports) = self.conf
-    '''if ports == ["mrw"] and mask_gran >= 32:
-      new_conf = (name + "_sub", str(depth), str(mask_gran), "rw")
-      line_field = ("name", "depth", "width", "ports")
-      new_line = " ".join(map(lambda x: " ".join(x), zip(line_field, new_conf)))
-      new_sram = SRAM_TSMC28(new_line)
-      self.sub_srams.append(new_sram)
-      reshaper = Spliter(self.conf, new_sram.conf)
-      reshaper.generate(self.mem)
-      return True'''
-    return False
-
-  def __reshape(self):
-    (name, width, depth, mask_gran, mask_seg, ports) = self.conf
-    if width == 2 and depth == 256:
-      new_conf = (name + "_sub", "64", "8", "mwrite,read", "2")
-      line_field = ("name", "depth", "width", "ports", "mask_gran")
-      new_line = " ".join(map(lambda x: " ".join(x), zip(line_field, new_conf)))
-      new_sram = SRAM_TSMC28(new_line)
-      self.sub_srams.append(new_sram)
-      reshaper = Reshaper(self.conf, new_sram.conf)
-      reshaper.generate(self.mem)
-      return True
-    return False
-
-  def __get_tsmc_lib(self):
-    mem, (readports, writeports, latchports, rwports, maskedports) = self.mem, self.ports_conf
-    blackbox = "// tsmc lib here\n"
-    (name, width, depth, mask_gran, mask_seg, _) = self.conf
-    nports = (len(readports), len(writeports), len(rwports))
-    addr_width = max(math.ceil(math.log(depth)/math.log(2)),1)
-    masked = len(maskedports) > 0
-    # from tsmc28_sram import gen_tsmc_ram_1pw, gen_tsmc_ram_1pnw, gen_tsmc_ram_2pw, gen_tsmc_ram_2pnw
-    # if nports == (1, 1, 0):
-    #   if masked:
-    #     blackbox = gen_tsmc_ram_2pw("TS6N28HPCPLVTA64X8M2F", width, mask_gran)
-    #   else:
-    #     blackbox = gen_tsmc_ram_2pnw("TS6N28HPCPLVTA64X14M2F")
-    # elif nports == (0, 0, 1):
-    #   if masked:
-    #     blackbox = gen_tsmc_ram_1pw('TS1N28HPCPLVTB8192X64M8SW', width, mask_gran, addr_width)
-    #   else:
-    #     blackbox = gen_tsmc_ram_1pnw('TS5N28HPCPLVTA64X144M2F', width, addr_width)
-    # else:
-    #   blackbox = "// unknown tsmc lib type\n"
-    return mem.generate(body=blackbox)
-
-  def generate(self, blackbox: bool, itself_only=False):
-    if itself_only:
-      # generate splits or reshapes
-      if self.sub_srams:
-        return self.mem.generate()
-      # use empty blackbox
-      elif blackbox:
-        return super().generate(blackbox=True)
-      # insert tsmc libs
-      else:
-        return self.__get_tsmc_lib()
-    else:
-      s = self.generate(blackbox, True)
-      for sram in self.sub_srams:
-        s += sram.generate(blackbox)
-      return s
-
-
 def main(args):
   f = open(args.output_file, "w") if (args.output_file) else None
   conf_file = args.conf
   for line in open(conf_file):
     sram = SRAM(line)
-    if args.tsmc28:
-      sram = SRAM_TSMC28(line)
-    else:
-      sram = SRAM(line)
     if f is not None:
         f.write(sram.generate(args.blackbox))
     else:
@@ -433,7 +287,6 @@ if __name__ == '__main__':
   import argparse
   parser = argparse.ArgumentParser(description='Memory generator for Rocket Chip')
   parser.add_argument('conf', metavar='.conf file')
-  parser.add_argument('--tsmc28', action='store_true', help='use tsmc28 sram to generate module body')
   parser.add_argument('--blackbox', '-b', action='store_true', help='set to disable output of module body')
   #parser.add_argument('--use_latches', '-l', action='store_true', help='set to enable use of latches')
   parser.add_argument('--output_file', '-o', help='name of output file, default is stdout')

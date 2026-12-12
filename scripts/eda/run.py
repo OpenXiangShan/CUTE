@@ -27,6 +27,27 @@ TOOLS_TIMEOUT = {"timing": 24 * 3600, "power": 7 * 3600}
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
 
+GITHUB_SUMMARY_FIELDS = (
+    "CUTE commit",
+    "Difftest commit",
+    "Top",
+    "Clock period (ns)",
+    "Setup clock uncertainty (ns)",
+    "SRAM implementation",
+    "Reused synthesis",
+    "Setup WNS (ns)",
+    "Setup TNS (ns)",
+    "Setup violating paths",
+    "Logic area excluding SRAM (library units)",
+    "Workload",
+    "Analysis window (ns)",
+    "Nets annotated from FSDB (%)",
+)
+GITHUB_POWER_FIELD = re.compile(
+    rf"(?:Total|Dynamic|Leakage) power \((?:(?:{NUMBER}[ \t]*)?[fpnumkMGT]?W|report units)\)"
+)
+
+
 def git(checkout, *args):
     return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
 
@@ -137,8 +158,8 @@ def power_metrics(directory):
             raise ValueError(f"PrimeTime report is missing {name}")
         powers[name] = float(match[1])
     units = (directory / "report_units.rpt").read_text()
-    unit = re.search(r"^\s*Power(?:\s+Units?)?\s*[:=]\s*([0-9A-Za-z.+-]+)", units, re.MULTILINE)
-    suffix = f" ({unit[1]})" if unit else " (report units)"
+    unit = re.search(r"^[ \t]*Power(?:[ \t]+Units?)?[ \t]*[:=][ \t]*(\S[^\r\n]*)", units, re.MULTILINE)
+    suffix = f" ({unit[1].rstrip()})" if unit else " (report units)"
     activity = (directory / "report_switching_activity.rpt").read_text()
     coverage = re.search(r"^[ \t]*Nets[ \t]+(\d+)\(\s*(\d+(?:\.\d+)?)%\)", activity, re.MULTILINE)
     if not coverage or int(coverage[1]) == 0:
@@ -302,7 +323,9 @@ def evaluate(
         require_tool("pt_shell")
     top = "CUTEV2Top" if analysis == "timing" else "TestTop"
     sram_mode = "blackbox" if analysis == "timing" else "macro"
-    env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    github_commands = {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT",
+                       "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY"}
+    env = {key: value for key, value in os.environ.items() if key not in github_commands}
     env.update(
         CUTE_EDA_TOP=top, CUTE_EDA_CLOCK_NS=str(clock), CUTE_EDA_CORNER=profile["corner"],
         CUTE_EDA_SETUP_UNCERTAINTY_NS="" if setup_uncertainty is None else str(setup_uncertainty),
@@ -355,7 +378,6 @@ def evaluate(
         make_group_readable(results)
     return summary
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("analysis", choices=("timing", "power"))
@@ -378,9 +400,12 @@ def main():
         group_readable=args.group_readable,
     )
     if args.github_summary is not None:
-        with args.github_summary.open("a") as output:
+        # The runner report can contain site metadata. Only publish approved fields.
+        with args.github_summary.open("a", encoding="utf-8") as output:
             output.write("## CUTE EDA evaluation\n\n")
-            output.writelines(f"- **{name}** · {value}\n" for name, value in summary.items())
+            for name, value in summary.items():
+                if name in GITHUB_SUMMARY_FIELDS or GITHUB_POWER_FIELD.fullmatch(name):
+                    output.write(f"- **{name}** · {value}\n")
 
 
 if __name__ == "__main__":
