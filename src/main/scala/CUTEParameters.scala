@@ -1252,6 +1252,7 @@ class TrStoreCommand(implicit p: Parameters) extends CuteBundle {
 class TrStoreControlIO(implicit p: Parameters) extends CuteBundle {
   val command = Decoupled(new TrStoreCommand)
   val done = Flipped(Decoupled(Bool()))
+  val sourceReleased = Input(Bool())
 }
 
 class ApplicationTensor_C_Info()(implicit p: Parameters) extends CuteBundle{
@@ -1298,6 +1299,7 @@ class AccMemoryTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
 
     val StoreMicroTaskReady                 = Flipped(Bool())//can configure the next store task
     val StoreMicroTaskValid                 = (Bool())       //current store-task configuration is valid
+    val StoreSourceReleased                 = Flipped(Bool())
     val StoreMicroTaskEndValid              = Flipped(Bool())//current store task completed
     val StoreMicroTaskEndReady              = (Bool())       //current store task completion acknowledged
 
@@ -1317,6 +1319,7 @@ class MatrixRegLoaderWriteLane(addrWidth: Int, dataWidth: Int, maskWidth: Int)(i
 class TrStoreIO(lanes: Int)(implicit p: Parameters) extends CuteBundle {
   val command = Flipped(Decoupled(new TrStoreCommand))
   val done = Decoupled(Bool())
+  val sourceReleased = Output(Bool())
   val read = Decoupled(Vec(lanes, Valid(new TrLinePosition(Tensor_MN, Tensor_K))))
   val result = Flipped(Decoupled(Vec(lanes, Valid(UInt(outsideDataWidth.W)))))
   val memory = Flipped(new LocalMMUIO)

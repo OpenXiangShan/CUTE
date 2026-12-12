@@ -223,12 +223,16 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
     }
     io.regId := command.regId
     io.command.ready := state === idle
+    // Each accepted read reserves a return slot. Upon entering drain, the
+    // final synchronous response is captured independently of memory ACKs.
+    val enteredDrain = state === drain && RegNext(state === issue, false.B)
+    val newCommand = io.command.bits
+    val nonempty = newCommand.rows =/= 0.U && newCommand.columns =/= 0.U
+    io.sourceReleased := enteredDrain || RegNext(io.command.fire && !nonempty, false.B)
     io.done.valid := state === finish
     io.done.bits := true.B
     when (io.done.fire) { state := idle }
     when (io.command.fire) {
-        val newCommand = io.command.bits
-        val nonempty = newCommand.rows =/= 0.U && newCommand.columns =/= 0.U
         val bytes = TrElementWidth.rowBytes(Mux(newCommand.transpose, newCommand.rows, newCommand.columns), newCommand.widths)
         val rows = Mux(newCommand.transpose, newCommand.columns, newCommand.rows)
         assert(newCommand.widths <= Bundles.MSew.e32 || newCommand.widths === Bundles.MSew.e4,
