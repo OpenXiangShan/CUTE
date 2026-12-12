@@ -89,7 +89,7 @@ jobs:
           launcher="$driver/node-env.sh"
           if ! cp -- "$site_launcher" "$launcher" ||
               ! sha256sum --check --status <<< "5ba2ad33d14541569694b2cee8a212aa7392bb625f6d24366b7f06d634a7e216  $launcher"; then
-            echo "::error::Could not verify the EDA launcher at $site_launcher"
+            echo "::error::Could not verify the EDA launcher."
             exit 1
           fi
           git checkout --detach "$revision"
@@ -123,7 +123,21 @@ jobs:
               "$ANALYSIS" "$GITHUB_WORKSPACE" "$profile" \
               "$state/netlists" "$run_dir/results" --group-readable \
               --difftest-checkout "$difftest_checkout" \
-              --github-summary "$GITHUB_STEP_SUMMARY" "${clock_args[@]}" 2>&1 | tee "$driver_log"; then
-            echo "::error::EDA evaluation failed. See $driver_log"
+              --github-summary "$GITHUB_STEP_SUMMARY" "${clock_args[@]}" 2>&1 |
+              tee "$driver_log" | awk '
+                BEGIN {
+                  phase = "(init|elaborate|blackbox-srams|prepare-rtl|dc|vcs|pt)"
+                  duration = "([0-9]+ days?, )?[0-9]+:[0-9][0-9]:[0-9][0-9]"
+                  progress = "^" phase " running: elapsed " duration
+                  progress = progress ", CPU [+][0-9]+[.][0-9]s since last update, "
+                  progress = progress "(no tool output yet|last log write " duration " ago)$"
+                }
+                $0 == "Reusing cached synthesis" ||
+                $0 ~ ("^(Starting|Finished) " phase "$") || $0 ~ progress {
+                  print
+                  fflush()
+                }
+              '; then
+            echo "::error::EDA evaluation failed. See the driver log on the runner."
             exit 1
           fi
