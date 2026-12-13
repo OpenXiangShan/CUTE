@@ -45,29 +45,11 @@ abstract class BaseTaskController(implicit p: Parameters) extends CuteModule {
   val io = IO(new TaskControllerIO)
 }
 
-object NewTaskController {
-  val RegIdWidth = 4
-  val MaxReadRegs = 3
-  val MaxWriteRegs = 1
-}
-
-class DecodedAmuCtrlEntry(implicit p: Parameters) extends CuteBundle {
-  import NewTaskController._
-
-  val ctrl = new AmuCtrlIO
-  val readRegs = Vec(MaxReadRegs, UInt(RegIdWidth.W))
-  val readValid = Vec(MaxReadRegs, Bool())
-  val writeRegs = Vec(MaxWriteRegs, UInt(RegIdWidth.W))
-  val writeValid = Vec(MaxWriteRegs, Bool())
-}
-
 object TaskCtrlOpKind extends ChiselEnum {
   val NopLike, LoadA, LoadB, LoadC, Compute, Store, Release, ZeroAcc, ZeroTr = Value
 }
 
 class TaskController(implicit p: Parameters) extends BaseTaskController {
-  import NewTaskController._
-
   dontTouch(io)
 
   // Scheduler flow: decode -> window/dependency build -> oldest-ready issue -> done/retire/enqueue.
@@ -299,62 +281,17 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   private val releaseIssueEvent = WireInit(0.U.asTypeOf(new ReleaseEventEntry))
   private val releaseIssueEventEn = WireInit(false.B)
 
-  // ===================== Decoded instruction FIFO =====================
-  private val decodedFifo = Module(new Queue(new DecodedAmuCtrlEntry, DecodedAmuCtrlFIFODepth))
+  private val commandFifo = Module(new Queue(new AmuCtrlIO, DecodedAmuCtrlFIFODepth))
+  commandFifo.io.enq <> io.ygjkctrl.amuCtrl
 
-  decodedFifo.io.enq.valid := io.ygjkctrl.amuCtrl.valid
-  io.ygjkctrl.amuCtrl.ready := decodedFifo.io.enq.ready
-
-  val amuCtrlBits = io.ygjkctrl.amuCtrl.bits
-  val decEntryEnq = Wire(new DecodedAmuCtrlEntry)
-  decEntryEnq.ctrl := amuCtrlBits
-
-  for (i <- 0 until MaxReadRegs) {
-    decEntryEnq.readRegs(i) := 0.U
-    decEntryEnq.readValid(i) := false.B
+  // TRs occupy the low bits and ACCs the high bits. MMA updates its ACC
+  // in place, so its destination covers both the read and the write.
+  class RegisterAccess extends Bundle {
+    val readA = UInt(TrMatrixRegCount.W)
+    val readB = UInt(TrMatrixRegCount.W)
+    val storeSrc = UInt((TrMatrixRegCount + AccMatrixRegCount).W)
+    val dst = UInt((TrMatrixRegCount + AccMatrixRegCount).W)
   }
-  for (i <- 0 until MaxWriteRegs) {
-    decEntryEnq.writeRegs(i) := 0.U
-    decEntryEnq.writeValid(i) := false.B
-  }
-
-
-  val enqMma = decodeMma(amuCtrlBits)
-  val enqLsu = decodeLsu(amuCtrlBits)
-  val enqArith = decodeArith(amuCtrlBits)
-
-  when(amuCtrlBits.isMma()) {
-    val mma = enqMma
-    decEntryEnq.readRegs(0) := mma.ms1
-    decEntryEnq.readRegs(1) := mma.ms2
-    decEntryEnq.readRegs(2) := mma.md
-    decEntryEnq.readValid(0) := true.B
-    decEntryEnq.readValid(1) := true.B
-    decEntryEnq.readValid(2) := true.B
-    decEntryEnq.writeRegs(0) := mma.md
-    decEntryEnq.writeValid(0) := true.B
-  }
-  when(amuCtrlBits.isMls()) {
-    val lsu = enqLsu
-    when(lsu.ls === 0.U) {
-      decEntryEnq.writeRegs(0) := lsu.ms
-      decEntryEnq.writeValid(0) := true.B
-    }.otherwise {
-      decEntryEnq.readRegs(0) := lsu.ms
-      decEntryEnq.readValid(0) := true.B
-    }
-  }
-  when(amuCtrlBits.isArith()) {
-    val arith = enqArith
-    // Current CUTE flow only supports mzero-style marith.
-    // Unknown marith opType is treated as NopLike (no read/write footprint).
-    when(isMzeroLike(arith)) {
-      decEntryEnq.writeRegs(0) := arith.md
-      decEntryEnq.writeValid(0) := true.B
-    }
-  }
-
-  decodedFifo.io.enq.bits := decEntryEnq
 
   // ===================== Issue window state =====================
   class IssueWindowSlot extends Bundle {
@@ -370,7 +307,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   class IssueWindowPayload(implicit p: Parameters) extends CuteBundle {
-    val entry = new DecodedAmuCtrlEntry
+    val ctrl = new AmuCtrlIO
+    val access = new RegisterAccess
     val trLoadBeats = UInt(MatrixRegMaxTensorDimBitSize.W)
     val trTailBytes = UInt(log2Ceil(outsideDataWidthByte + 1).W)
     val trOddTail = Bool()
@@ -408,42 +346,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val fuAccStorer0 = RegInit(0.U.asTypeOf(new FuTracker))
 
   private def slotOH(idx: UInt): UInt = UIntToOH(idx, WinDepth)
-  private def abIdx(x: UInt): UInt = x(TrMatrixRegIdWidth - 1, 0)
-  private def cIdx(x: UInt): UInt = x(AccMatrixRegIdWidth - 1, 0)
+  private def trMask(id: UInt): UInt = UIntToOH(id(TrMatrixRegIdWidth - 1, 0), TrMatrixRegCount)
+  private def accMask(id: UInt): UInt =
+    Cat(UIntToOH(id(AccMatrixRegIdWidth - 1, 0), AccMatrixRegCount), 0.U(TrMatrixRegCount.W))
 
   private def decodeMma(ctrl: AmuCtrlIO): AmuMmaIO = ctrl.data.asTypeOf(new AmuMmaIO)
   private def decodeLsu(ctrl: AmuCtrlIO): AmuLsuIO = ctrl.data.asTypeOf(new AmuLsuIO)
   private def decodeArith(ctrl: AmuCtrlIO): AmuArithIO = ctrl.data.asTypeOf(new AmuArithIO)
   private def isMzeroLike(arith: AmuArithIO): Bool = arith.opType(8, 2) === "b1101110".U
-
-  private def isReadAB(op: TaskCtrlOpKind.Type, mma: AmuMmaIO, lsu: AmuLsuIO, reg: UInt, treatStoreAsABRead: Bool): Bool = {
-    (op === TaskCtrlOpKind.Compute) && (abIdx(mma.ms1) === abIdx(reg) || abIdx(mma.ms2) === abIdx(reg)) ||
-      (op === TaskCtrlOpKind.Store) && treatStoreAsABRead && (abIdx(lsu.ms) === abIdx(reg))
-  }
-
-  private def isReadC(op: TaskCtrlOpKind.Type, mma: AmuMmaIO, lsu: AmuLsuIO, reg: UInt, treatStoreAsCRead: Bool): Bool = {
-    ((op === TaskCtrlOpKind.Compute) && (cIdx(mma.md) === cIdx(reg))) ||
-      ((op === TaskCtrlOpKind.Store) && treatStoreAsCRead && (cIdx(lsu.ms) === cIdx(reg)))
-  }
-
-  private def isWriteAB(op: TaskCtrlOpKind.Type, lsu: AmuLsuIO, arith: AmuArithIO, reg: UInt): Bool = {
-    ((op === TaskCtrlOpKind.LoadA || op === TaskCtrlOpKind.LoadB) && (abIdx(lsu.ms) === abIdx(reg))) ||
-      ((op === TaskCtrlOpKind.ZeroTr) && (abIdx(arith.md) === abIdx(reg)))
-  }
-
-  private def isWriteC(op: TaskCtrlOpKind.Type, mma: AmuMmaIO, lsu: AmuLsuIO, arith: AmuArithIO, reg: UInt): Bool = {
-    ((op === TaskCtrlOpKind.Compute) && (cIdx(mma.md) === cIdx(reg))) ||
-      ((op === TaskCtrlOpKind.LoadC) && (cIdx(lsu.ms) === cIdx(reg))) ||
-      ((op === TaskCtrlOpKind.ZeroAcc) && (cIdx(arith.md) === cIdx(reg)))
-  }
-
-  private def isReadAOfCompute(op: TaskCtrlOpKind.Type, mma: AmuMmaIO, reg: UInt): Bool = {
-    (op === TaskCtrlOpKind.Compute) && (abIdx(mma.ms1) === abIdx(reg))
-  }
-
-  private def isReadBOfCompute(op: TaskCtrlOpKind.Type, mma: AmuMmaIO, reg: UInt): Bool = {
-    (op === TaskCtrlOpKind.Compute) && (abIdx(mma.ms2) === abIdx(reg))
-  }
 
   // ===================== Done handshakes (level-ready) =====================
   val trLoader0OwnerValid = fuTrLoader0.busy && slots(fuTrLoader0.ownerSlot).valid
@@ -498,15 +408,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   // ===================== Enqueue-side classification =====================
-  val deqValid = decodedFifo.io.deq.valid
-  val deqEntry = decodedFifo.io.deq.bits
-
-  val deqCtrl = deqEntry.ctrl
+  val deqValid = commandFifo.io.deq.valid
+  val deqCtrl = commandFifo.io.deq.bits
   val deqIsMma = deqCtrl.isMma()
   val deqIsArith = deqCtrl.isArith()
   val deqIsLsu = deqCtrl.isMls()
   val deqIsRelease = deqCtrl.isRelease()
 
+  val deqMma = decodeMma(deqCtrl)
   val deqLsu = decodeLsu(deqCtrl)
   val deqArith = decodeArith(deqCtrl)
 
@@ -522,7 +431,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val deqOpKind = Wire(TaskCtrlOpKind())
   deqOpKind := TaskCtrlOpKind.NopLike
   when(deqIsMma) {
-    val supported = decodeMmaComputeType(decodeMma(deqCtrl)) =/= MteComputeType.ComputeTypeUndef
+    val supported = decodeMmaComputeType(deqMma) =/= MteComputeType.ComputeTypeUndef
     when(deqValid) { assert(supported, "Unsupported CUTE MMA operation") }
     when(supported) { deqOpKind := TaskCtrlOpKind.Compute }
   }.elsewhen(deqIsLsu && deqLsu.ls === 1.U) {
@@ -541,6 +450,28 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     deqOpKind := TaskCtrlOpKind.ZeroTr
   }
 
+  val access = WireInit(0.U.asTypeOf(new RegisterAccess))
+  switch(deqOpKind) {
+    is(TaskCtrlOpKind.Compute) {
+      access.readA := trMask(deqMma.ms1)
+      access.readB := trMask(deqMma.ms2)
+      access.dst := accMask(deqMma.md)
+    }
+    is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB) { access.dst := trMask(deqLsu.ms) }
+    is(TaskCtrlOpKind.LoadC) { access.dst := accMask(deqLsu.ms) }
+    is(TaskCtrlOpKind.ZeroTr) { access.dst := trMask(deqArith.md) }
+    is(TaskCtrlOpKind.ZeroAcc) { access.dst := accMask(deqArith.md) }
+    is(TaskCtrlOpKind.Store) {
+      access.storeSrc := Mux(deqLsu.isacc, accMask(deqLsu.ms), trMask(deqLsu.ms))
+    }
+  }
+
+  // Read-only users contend for a TR port only after issue.
+  val mmaPortA = RegInit(0.U(TrMatrixRegCount.W))
+  val mmaPortB = RegInit(0.U(TrMatrixRegCount.W))
+  val storePort = RegInit(0.U(TrMatrixRegCount.W))
+  assert(!((mmaPortA | mmaPortB) & storePort).orR, "Conflicting TR read port owners")
+
   // ===================== Oldest-ready issue selection (based on cycle-start state) =====================
   val completedVec = VecInit(slots.map(s => s.valid && s.completed)).asUInt
   val readAVec = VecInit(slots.map(s => s.valid && s.readADone)).asUInt
@@ -553,42 +484,31 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val scaleControllersReady = io.ASC_MicroTask_Config.zip(io.BSC_MicroTask_Config).map { case (a, b) =>
     a.MicroTaskReady && b.MicroTaskReady
   }.getOrElse(true.B)
+  val accLoadReady = !fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady
+  val accStoreReady = !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady
+  val computeReady = !fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady &&
+    io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady
+
   val readyBySlot = Wire(Vec(WinDepth, Bool()))
-  readyBySlot.foreach(_ := false.B)
-  for (slotIdx <- 0 until WinDepth) {
-    val slot = slots(slotIdx)
-    val slotPayload = slotPayloads(slotIdx)
-    val slotAge = (slotIdx.U + WinDepth.U - winHead)(SlotIdxWidth - 1, 0)
-    val inWindow = slotAge < winCount
-    val slotCanConsider = inWindow && slot.valid && !slot.issued
+  for (i <- 0 until WinDepth) {
+    val slot = slots(i)
+    val payload = slotPayloads(i)
+    val age = (i.U + WinDepth.U - winHead)(SlotIdxWidth - 1, 0)
+    val depsReady = (slot.waitCompleteMask & ~completedVec) === 0.U &&
+      (slot.waitReadAMask & ~readAVec) === 0.U && (slot.waitReadBMask & ~readBVec) === 0.U
 
-    val slotDepReady = Mux(
-      slotCanConsider,
-      ((slot.waitCompleteMask & (~completedVec)(WinDepth - 1, 0)) === 0.U) &&
-        ((slot.waitReadAMask & (~readAVec)(WinDepth - 1, 0)) === 0.U) &&
-        ((slot.waitReadBMask & (~readBVec)(WinDepth - 1, 0)) === 0.U),
-      false.B
-    )
-
-    val slotFuReady = Mux(
-      slotCanConsider,
-      MuxLookup(slot.opKind.asUInt, true.B)(Seq(
-        TaskCtrlOpKind.LoadA.asUInt -> trLoadReady,
-        TaskCtrlOpKind.LoadB.asUInt -> trLoadReady,
-        TaskCtrlOpKind.LoadC.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
-        TaskCtrlOpKind.ZeroAcc.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
-        TaskCtrlOpKind.ZeroTr.asUInt -> trLoadReady,
-        TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(slotPayload.entry.ctrl).isacc,
-          !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady,
-          !fuTrStorer0.busy),
-        TaskCtrlOpKind.Compute.asUInt -> (!fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady && io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady),
-        TaskCtrlOpKind.Release.asUInt -> true.B,
-        TaskCtrlOpKind.NopLike.asUInt -> true.B
-      )),
-      false.B
-    )
-
-    readyBySlot(slotIdx) := slotCanConsider && slotDepReady && slotFuReady
+    val trStoreReady = !fuTrStorer0.busy && !((mmaPortA | mmaPortB) & payload.access.storeSrc).orR
+    val mmaPortsFree = !((payload.access.readA | payload.access.readB) & storePort).orR
+    val slotFuReady = MuxLookup(slot.opKind.asUInt, true.B)(Seq(
+      TaskCtrlOpKind.LoadA.asUInt -> trLoadReady,
+      TaskCtrlOpKind.LoadB.asUInt -> trLoadReady,
+      TaskCtrlOpKind.LoadC.asUInt -> accLoadReady,
+      TaskCtrlOpKind.ZeroAcc.asUInt -> accLoadReady,
+      TaskCtrlOpKind.ZeroTr.asUInt -> trLoadReady,
+      TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(payload.ctrl).isacc, accStoreReady, trStoreReady),
+      TaskCtrlOpKind.Compute.asUInt -> (mmaPortsFree && computeReady)
+    ))
+    readyBySlot(i) := age < winCount && slot.valid && !slot.issued && depsReady && slotFuReady
   }
 
   // Circular oldest-first priority: search from the head to the end, then wrap.
@@ -612,7 +532,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val issueSlot = slots(issueSlotIdx)
   val issuePayload = slotPayloads(issueSlotIdx)
   val issueSelectedIsRelease = issueFound && issueSlot.opKind === TaskCtrlOpKind.Release
-  val selectedRelease = issuePayload.entry.ctrl.data.asTypeOf(new AmuReleaseIO)
+  val selectedRelease = issuePayload.ctrl.data.asTypeOf(new AmuReleaseIO)
   io.ygjkctrl.mrelease.valid := issueSelectedIsRelease
   io.ygjkctrl.mrelease.bits.msyncRd(selectedRelease.msyncRd) := true.B
   val issueFire = issueFound && (!issueSelectedIsRelease || io.ygjkctrl.mrelease.ready)
@@ -623,9 +543,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }.elsewhen(issueFire && issueSelectedIsRelease) {
     releaseHoldValid := false.B
   }
-
-  val deqStoreReadsAB = deqIsLsu && (deqLsu.ls === 1.U) && !deqLsu.isacc
-  val deqStoreReadsC = deqIsLsu && (deqLsu.ls === 1.U) && deqLsu.isacc
 
   // ===================== Retirement lookahead (after done convergence) =====================
   val headSlot = slots(winHead)
@@ -644,14 +561,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   // Allow retire + enqueue in the same cycle, including full-window reuse of the retired slot
   val windowFull = winCount === WinDepth.U
   val enqueueCanFire = deqValid && (!windowFull || retireFire)
-  decodedFifo.io.deq.ready := enqueueCanFire
-  val enqueueFire = decodedFifo.io.deq.fire
+  commandFifo.io.deq.ready := enqueueCanFire
+  val enqueueFire = commandFifo.io.deq.fire
 
   val enqueueSlotIdx = Mux(windowFull, winHead, winTail)
   val ownedWork = deqValid || (winCount =/= 0.U)
 
   // ===================== Issue dispatch bridge =====================
-  val issueCtrl = issuePayload.entry.ctrl
+  val issueCtrl = issuePayload.ctrl
   val issueLsu = decodeLsu(issueCtrl)
   val issueTrLoader1 = !trLoader0Ready && trLoader1Ready
   val issueMma = decodeMma(issueCtrl)
@@ -762,7 +679,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       )
     ))
     allocDesc.transpose := deqLsu.transpose
-    if (EnableDifftest) allocDesc.pc := deqEntry.ctrl.pc.get else allocDesc.pc := 0.U
+    if (EnableDifftest) allocDesc.pc := deqCtrl.pc.get else allocDesc.pc := 0.U
 
     when(enqueueFire && allocPrefetchStream =/= MatrixPrefetchStream.none) {
       matrixPrefetch.allocate.valid := true.B
@@ -1155,14 +1072,17 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     }
   }
 
+  when(trStorer0Done) { storePort := 0.U }
+
   when(adcDone) {
+    mmaPortA := 0.U
     val owner = fuCompute.ownerSlot
     assert(slots(owner).valid, "TaskController: ADC owner slot invalid on done")
     assert(!slots(owner).readADone, "TaskController: duplicated ADC done")
     slots(owner).readADone := true.B
 
     val slotPayload = slotPayloads(owner)
-    val mma = decodeMma(slotPayload.entry.ctrl)
+    val mma = decodeMma(slotPayload.ctrl)
     computeReadAFinishEvent.eventType := 1.U
     computeReadAFinishEvent.aReg := mma.ms1(1, 0)
     computeReadAFinishEvent.bReg := mma.ms2(1, 0)
@@ -1179,13 +1099,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   when(bdcDone) {
+    mmaPortB := 0.U
     val owner = fuCompute.ownerSlot
     assert(slots(owner).valid, "TaskController: BDC owner slot invalid on done")
     assert(!slots(owner).readBDone, "TaskController: duplicated BDC done")
     slots(owner).readBDone := true.B
 
     val slotPayload = slotPayloads(owner)
-    val mma = decodeMma(slotPayload.entry.ctrl)
+    val mma = decodeMma(slotPayload.ctrl)
     computeReadBFinishEvent.eventType := 2.U
     computeReadBFinishEvent.aReg := mma.ms1(1, 0)
     computeReadBFinishEvent.bReg := mma.ms2(1, 0)
@@ -1208,7 +1129,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     fuCompute.busy := false.B
 
     val slotPayload = slotPayloads(owner)
-    val mma = decodeMma(slotPayload.entry.ctrl)
+    val mma = decodeMma(slotPayload.ctrl)
     computeWriteCFinishEvent.eventType := 3.U
     computeWriteCFinishEvent.aReg := mma.ms1(1, 0)
     computeWriteCFinishEvent.bReg := mma.ms2(1, 0)
@@ -1257,7 +1178,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     newSlot.waitReadAMask := 0.U
     newSlot.waitReadBMask := 0.U
     newSlot.opKind := deqOpKind
-    newPayload.entry := deqEntry
+    newPayload.ctrl := deqCtrl
+    newPayload.access := access
     // A beat has a power-of-two number of elements at every supported EEW.
     // Derive both counts from the same unrounded element length before issue.
     val trRowElements = Mux(deqLsu.isB ^ deqLsu.transpose, deqLsu.row, deqLsu.column)
@@ -1290,101 +1212,27 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       newPayload.fifoIdx := storeIssueIdx
     }
 
-    val newReadsAB = deqOpKind === TaskCtrlOpKind.Compute || (deqOpKind === TaskCtrlOpKind.Store && deqStoreReadsAB)
-    val newReadsC = deqOpKind === TaskCtrlOpKind.Compute || (deqOpKind === TaskCtrlOpKind.Store && deqStoreReadsC)
-    val newWritesAB =
-      deqOpKind === TaskCtrlOpKind.LoadA ||
-      deqOpKind === TaskCtrlOpKind.LoadB ||
-      deqOpKind === TaskCtrlOpKind.ZeroTr
-    val newWritesC =
-      deqOpKind === TaskCtrlOpKind.LoadC ||
-      deqOpKind === TaskCtrlOpKind.ZeroAcc ||
-      deqOpKind === TaskCtrlOpKind.Compute
-
+    val touched = access.readA | access.readB | access.storeSrc | access.dst
+    val deqIsStore = deqOpKind === TaskCtrlOpKind.Store
     val depCompleteBits = Wire(Vec(WinDepth, Bool()))
     val depReadABits = Wire(Vec(WinDepth, Bool()))
     val depReadBBits = Wire(Vec(WinDepth, Bool()))
 
-    // Build dependencies only against strictly older in-window slots (ring age from head).
-    // Age base is post-retire view because state update priority is done -> retire -> enqueue -> issue.
-    val depOlderMask = Wire(Vec(WinDepth, Bool()))
-    depOlderMask.foreach(_ := false.B)
-    val depHead = Mux(retireFire, (winHead + 1.U)(SlotIdxWidth - 1, 0), winHead)
-    val depCount = winCount - retireFire.asUInt
-    for (age <- 0 until WinDepth) {
-      val idx = (depHead + age.U)(SlotIdxWidth - 1, 0)
-      when(age.U < depCount) {
-        depOlderMask(idx) := true.B
-      }
-    }
-
     for (j <- 0 until WinDepth) {
+      // In-order admission makes every live slot except the retiring head older.
       val older = slots(j)
-      val olderValid = older.valid && depOlderMask(j)
-      val olderCtrl = slotPayloads(j).entry.ctrl
-      val olderMma = decodeMma(olderCtrl)
-      val olderLsu = decodeLsu(olderCtrl)
-      val olderArith = decodeArith(olderCtrl)
+      val live = older.valid && !(retireFire && winHead === j.U)
+      val payload = slotPayloads(j)
+      val previous = payload.access
 
-      val olderIsStore = older.opKind === TaskCtrlOpKind.Store
-      val olderStoreReadsAB = olderIsStore && !olderLsu.isacc
-      val olderStoreReadsC = olderIsStore && olderLsu.isacc
-
-      val olderReadABHit =
-        isReadAB(older.opKind, olderMma, olderLsu, deqEntry.writeRegs(0), olderStoreReadsAB)
-      val olderReadCHit =
-        isReadC(older.opKind, olderMma, olderLsu, deqEntry.writeRegs(0), olderStoreReadsC)
-
-      val olderWriteABHitForNewRead =
-        (deqEntry.readValid(0) && isWriteAB(older.opKind, olderLsu, olderArith, deqEntry.readRegs(0))) ||
-        (deqEntry.readValid(1) && isWriteAB(older.opKind, olderLsu, olderArith, deqEntry.readRegs(1))) ||
-        (deqEntry.readValid(2) && isWriteAB(older.opKind, olderLsu, olderArith, deqEntry.readRegs(2)))
-      val olderWriteCHitForNewRead =
-        (deqEntry.readValid(0) && isWriteC(older.opKind, olderMma, olderLsu, olderArith, deqEntry.readRegs(0))) ||
-        (deqEntry.readValid(1) && isWriteC(older.opKind, olderMma, olderLsu, olderArith, deqEntry.readRegs(1))) ||
-        (deqEntry.readValid(2) && isWriteC(older.opKind, olderMma, olderLsu, olderArith, deqEntry.readRegs(2)))
-      val olderWriteABHitForNewWrite = deqEntry.writeValid(0) && isWriteAB(older.opKind, olderLsu, olderArith, deqEntry.writeRegs(0))
-      val olderWriteCHitForNewWrite = deqEntry.writeValid(0) && isWriteC(older.opKind, olderMma, olderLsu, olderArith, deqEntry.writeRegs(0))
-
-      val olderWritesAB =
-        older.opKind === TaskCtrlOpKind.LoadA ||
-        older.opKind === TaskCtrlOpKind.LoadB ||
-        older.opKind === TaskCtrlOpKind.ZeroTr
-      val olderWritesC =
-        older.opKind === TaskCtrlOpKind.LoadC ||
-        older.opKind === TaskCtrlOpKind.ZeroAcc ||
-        older.opKind === TaskCtrlOpKind.Compute
-
-      val olderReadsABByComputeA = isReadAOfCompute(older.opKind, olderMma, deqEntry.writeRegs(0))
-      val olderReadsABByComputeB = isReadBOfCompute(older.opKind, olderMma, deqEntry.writeRegs(0))
-
-      val depCompleteJ = Mux(
-        deqOpKind === TaskCtrlOpKind.Release,
-        olderValid && (older.opKind === TaskCtrlOpKind.Store),
-        olderValid && (
-          // Keep stores in instruction order, even when an older one waits
-          // for load data; no address-overlap detector is introduced here.
-          (deqOpKind === TaskCtrlOpKind.Store && olderIsStore) ||
-          // An older TR store retains its read resource until completion.
-          (deqOpKind === TaskCtrlOpKind.Compute && olderStoreReadsAB &&
-            (abIdx(olderLsu.ms) === abIdx(decodeMma(deqCtrl).ms1) ||
-              abIdx(olderLsu.ms) === abIdx(decodeMma(deqCtrl).ms2))) ||
-          (olderWritesAB && newReadsAB && olderWriteABHitForNewRead) ||
-          (olderWritesC && newReadsC && olderWriteCHitForNewRead) ||
-          (olderWritesAB && newWritesAB && olderWriteABHitForNewWrite) ||
-          (olderWritesC && newWritesC && olderWriteCHitForNewWrite) ||
-          (newWritesAB && olderReadABHit && !olderReadsABByComputeA && !olderReadsABByComputeB) ||
-          (newWritesC && olderReadCHit)
-        )
-      )
-
-      depCompleteBits(j) := depCompleteJ
-      depReadABits(j) := (deqOpKind =/= TaskCtrlOpKind.Release) && olderValid && (
-        (newWritesAB && olderReadsABByComputeA) ||
-        (deqStoreReadsAB && isReadAOfCompute(older.opKind, olderMma, deqLsu.ms)))
-      depReadBBits(j) := (deqOpKind =/= TaskCtrlOpKind.Release) && olderValid && (
-        (newWritesAB && olderReadsABByComputeB) ||
-        (deqStoreReadsAB && isReadBOfCompute(older.opKind, olderMma, deqLsu.ms)))
+      // Loads may overlap each other. Order every memory pair involving a store.
+      val olderStore = older.opKind === TaskCtrlOpKind.Store
+      val ordered = (olderStore && (deqIsLoad || deqIsRelease)) || (deqIsStore && payload.ctrl.isMls())
+      val waitWrite = (previous.dst & touched).orR
+      val waitStore = (previous.storeSrc & access.dst).orR
+      depCompleteBits(j) := live && (ordered || waitWrite || waitStore)
+      depReadABits(j) := live && (previous.readA & access.dst).orR
+      depReadBBits(j) := live && (previous.readB & access.dst).orR
     }
 
     newSlot.waitCompleteMask := depCompleteBits.asUInt
@@ -1417,6 +1265,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         fuAccLoader0.ownerSlot := issueSlotIdx
       }
       is(TaskCtrlOpKind.Compute) {
+        mmaPortA := issuePayload.access.readA
+        mmaPortB := issuePayload.access.readB
         fuCompute.busy := true.B
         fuCompute.ownerSlot := issueSlotIdx
       }
@@ -1425,6 +1275,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
           fuAccStorer0.busy := true.B
           fuAccStorer0.ownerSlot := issueSlotIdx
         }.otherwise {
+          storePort := issuePayload.access.storeSrc(TrMatrixRegCount - 1, 0)
           fuTrStorer0.busy := true.B
           fuTrStorer0.ownerSlot := issueSlotIdx
         }
@@ -1484,8 +1335,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       val owner = fu.ownerSlot
       val slotPayload = slotPayloads(owner)
       val op = slots(owner).opKind
-      val lsu = decodeLsu(slotPayload.entry.ctrl)
-      val arith = decodeArith(slotPayload.entry.ctrl)
+      val lsu = decodeLsu(slotPayload.ctrl)
+      val arith = decodeArith(slotPayload.ctrl)
       val reg = Mux(op === TaskCtrlOpKind.ZeroTr, arith.md(1, 0), lsu.ms(1, 0))
 
       event.eventType := 2.U
@@ -1506,8 +1357,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val owner = fuAccLoader0.ownerSlot
     val slotPayload = slotPayloads(owner)
     val op = slots(owner).opKind
-    val lsu = decodeLsu(slotPayload.entry.ctrl)
-    val arith = decodeArith(slotPayload.entry.ctrl)
+    val lsu = decodeLsu(slotPayload.ctrl)
+    val arith = decodeArith(slotPayload.ctrl)
     val reg = Mux(op === TaskCtrlOpKind.ZeroAcc, arith.md(1, 0), lsu.ms(1, 0))
     val row = Mux(op === TaskCtrlOpKind.ZeroAcc, 0.U, lsu.row)
     val col = Mux(op === TaskCtrlOpKind.ZeroAcc, 0.U, lsu.column)
@@ -1528,7 +1379,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   when(storeDone) {
     val owner = Mux(trStorer0Done, fuTrStorer0.ownerSlot, fuAccStorer0.ownerSlot)
     val slotPayload = slotPayloads(owner)
-    val lsu = decodeLsu(slotPayload.entry.ctrl)
+    val lsu = decodeLsu(slotPayload.ctrl)
 
     storeFinishEvent.eventType := 1.U
     storeFinishEvent.regId := lsu.ms(1, 0)
@@ -1546,12 +1397,11 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   if (EnableDifftest) {
     val releaseFinish = CuteDifftest(new DiffAmuFinishEvent, delay = 3, dontCare = true)
     val releaseIssueOwnerSlot = issueSlotIdx
-    val releaseIssueOwnerEntry = issuePayload.entry
 
-    releaseFinish.coreid := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, releaseIssueOwnerEntry.ctrl.coreid.get, 0.U)
+    releaseFinish.coreid := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, issueCtrl.coreid.get, 0.U)
     releaseFinish.index := 1.U
     releaseFinish.valid := issueFire && issueSlot.opKind === TaskCtrlOpKind.Release
-    releaseFinish.pc := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, releaseIssueOwnerEntry.ctrl.pc.get, 0.U)
+    releaseFinish.pc := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, issueCtrl.pc.get, 0.U)
 
     when(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release) {
       dontTouch(releaseIssueOwnerSlot)
@@ -1589,7 +1439,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     enable <- cStoreDescEn
   } table.log(desc, enable, "StoreDescriptor", clock, reset)
 
-  val mmaDoneType = decodeMmaComputeType(decodeMma(slotPayloads(fuCompute.ownerSlot).entry.ctrl))
+  val mmaDoneType = decodeMmaComputeType(decodeMma(slotPayloads(fuCompute.ownerSlot).ctrl))
   val releaseDone = issueFire && issueSlot.opKind === TaskCtrlOpKind.Release
   io.perfProbe.ownedWork := ownedWork
   io.perfProbe.retire := retireFire
@@ -1599,7 +1449,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.perfProbe.storeDone := storeFinishEventEn
   io.perfProbe.compDone := computeWriteCFinishEventEn
   io.perfProbe.releaseDone := releaseDone
-  io.perfProbe.mmaNonfpDone := computeWriteCFinishEventEn && !decodeMma(slotPayloads(fuCompute.ownerSlot).entry.ctrl).isfp
+  io.perfProbe.mmaNonfpDone := computeWriteCFinishEventEn && !decodeMma(slotPayloads(fuCompute.ownerSlot).ctrl).isfp
   io.perfProbe.mmaFp16Done := computeWriteCFinishEventEn && (mmaDoneType === MteComputeType.F16F16F32)
   io.perfProbe.mmaBf16Done := computeWriteCFinishEventEn && (mmaDoneType === MteComputeType.BF16BF16F32)
   io.perfProbe.mmaTf32Done := computeWriteCFinishEventEn && (mmaDoneType === MteComputeType.TF32TF32F32)
