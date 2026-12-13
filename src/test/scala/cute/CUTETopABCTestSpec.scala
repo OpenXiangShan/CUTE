@@ -423,11 +423,10 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
             (BigInt(if (isB) rows else columns) << 3) | BigInt(width)
         }
 
-        val concurrentLoad = lsu(2, store = false, isB = false, transpose = false, inputA)
         val commands = mutable.Queue[(Int, BigInt)](
           1 -> lsu(0, store = false, isB = false, transpose = false, inputA),
           1 -> lsu(0, store = true, isB = false, transpose = false, outputA),
-          1 -> concurrentLoad,
+          1 -> lsu(2, store = false, isB = false, transpose = false, inputA),
           1 -> lsu(1, store = false, isB = true, transpose = false, inputB),
           1 -> lsu(1, store = true, isB = true, transpose = false, outputB),
           1 -> lsu(0, store = true, isB = false, transpose = true, outputAT, 64),
@@ -481,15 +480,10 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
         var release = false
         var loads = 0
         var storesDone = 0
-        var concurrentALoad = false
         val ackLanes = mutable.Set.empty[Int]
         val storeChannels = dut.TrStorer0RequestChannelCount
         while (!release && cycle < 12000) {
-          // Present the independent load after a store has started. Dynamic FU
-          // dispatch may otherwise finish it before the first store request.
-          val waitForStore = commands.headOption.contains(1 -> concurrentLoad) &&
-            !seen.exists(addr => addr >= outputA && addr < outputB)
-          dut.io.ctrl2top.amuCtrl.valid.poke((commands.nonEmpty && !waitForStore).B)
+          dut.io.ctrl2top.amuCtrl.valid.poke(commands.nonEmpty.B)
           if (commands.nonEmpty) {
             dut.io.ctrl2top.amuCtrl.bits.op.poke(commands.front._1.U)
             dut.io.ctrl2top.amuCtrl.bits.data.poke(commands.front._2.U)
@@ -509,7 +503,7 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
               response.bits.ReseponseData.poke(item.data.U)
             }
           }
-          if (commands.nonEmpty && !waitForStore && dut.io.ctrl2top.amuCtrl.ready.peek().litToBoolean) commands.dequeue()
+          if (commands.nonEmpty && dut.io.ctrl2top.amuCtrl.ready.peek().litToBoolean) commands.dequeue()
           for (lane <- 0 until 8) {
             val request = dut.io.mmu2llc.Request(lane)
             val response = dut.io.mmu2llc.Response(lane)
@@ -528,10 +522,8 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
                 val reg = if (address >= inputB) 1 else 0
                 val row = ((address - (if (reg == 1) inputB else inputA)) / 64).toInt
                 assert(row >= 0 && row < 128)
+                if (loads >= 128) assert(storesDone == 1, "load overtook the first TR store")
                 loads += 1
-                if (reg == 0 && seen.exists(addr => addr >= outputA && addr < outputB)) {
-                  concurrentALoad = true
-                }
                 word((0 until 64).map(column => dataByte(reg, row, column)))
               }
               val responseLane = if (write) ((id >> 3).toInt + 3) % 8 else lane
@@ -556,7 +548,6 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
         assert(release, s"CUTE timed out: remaining commands=${commands.size}, loads=$loads/384, " +
           s"writes=${seen.size}/${expected.size}, finished stores=$storesDone, " +
           s"queued responses=${queued.map(_.size).mkString(",")}, held=${held.toSeq}")
-        assert(concurrentALoad, "TR load did not make progress while trStorer0 was active")
         if (storeChannels == 8) assert(ackLanes == (0 until 8).toSet, "full width must exercise every ACK lane")
         else assert(ackLanes.exists(_ >= storeChannels), "fixture did not exercise ACK reception outside request quota")
         dut.io.ctrl2top.amuCtrl.valid.poke(false.B)

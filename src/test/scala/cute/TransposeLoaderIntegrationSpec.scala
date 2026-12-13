@@ -27,10 +27,11 @@ class TransposeLoaderIntegrationHarness(zeroCommands: Boolean = false)(implicit 
   val tc = Module(new TaskController)
   val a = Module(TrLoaderBackend(0, TrLoader0UseLegacyLoader))
   val b = Module(TrLoaderBackend(1, TrLoader1UseLegacyLoader))
-  tc.io.trStorer0.sourceReleased := false.B
-  tc.io.trStorer0.command.ready := false.B
-  tc.io.trStorer0.done.valid := false.B
-  tc.io.trStorer0.done.bits := false.B
+  for (store <- Seq(tc.io.trStorer0)) {
+    store.command.ready := false.B
+    store.done.valid := false.B
+    store.done.bits := false.B
+  }
   tc.io.DebugTimeStampe := 0.U
   tc.io.ygjkctrl.reset := false.B
   tc.io.ygjkctrl.mrelease.ready := true.B
@@ -62,7 +63,6 @@ class TransposeLoaderIntegrationHarness(zeroCommands: Boolean = false)(implicit 
   tc.io.accMemoryConfig.LoadMicroTaskReady := true.B
   tc.io.accMemoryConfig.StoreMicroTaskReady := true.B
   tc.io.accMemoryConfig.LoadMicroTaskEndValid := false.B
-  tc.io.accMemoryConfig.StoreSourceReleased := false.B
   tc.io.accMemoryConfig.StoreMicroTaskEndValid := false.B
   a.io.ConfigInfo <> tc.io.trLoader0Config
   b.io.ConfigInfo <> tc.io.trLoader1Config
@@ -431,7 +431,6 @@ class TrMatrixStoreControlHarness(implicit p: Parameters) extends CuteModule {
     val loads = Output(Vec(3, Bool()))
     val loadDone = Input(Vec(3, Bool()))
     val cStore = Output(Bool())
-    val cSourceReleased = Input(Bool())
     val cStoreDone = Input(Bool())
     val compute = Output(Bool())
     val computeDone = Input(Vec(3, Bool()))
@@ -456,7 +455,6 @@ class TrMatrixStoreControlHarness(implicit p: Parameters) extends CuteModule {
   taskController.io.trLoader0Config.MicroTaskEndValid := io.loadDone(0)
   taskController.io.trLoader1Config.MicroTaskEndValid := io.loadDone(1)
   taskController.io.accMemoryConfig.LoadMicroTaskEndValid := io.loadDone(2)
-  taskController.io.accMemoryConfig.StoreSourceReleased := io.cSourceReleased
   taskController.io.accMemoryConfig.StoreMicroTaskEndValid := io.cStoreDone
   io.loads := VecInit(taskController.io.trLoader0Config.MicroTaskValid,
     taskController.io.trLoader1Config.MicroTaskValid,
@@ -498,35 +496,32 @@ class TrMatrixStoreControlHarness(implicit p: Parameters) extends CuteModule {
 class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
   behavior of "A/B matrix-store scheduling"
 
-  private def initialize(dut: TrMatrixStoreControlHarness): Unit = {
-    dut.io.command.valid.poke(false.B)
-    dut.io.op.poke(1.U)
-    dut.io.a.sourceReleased.poke(false.B)
-    dut.io.cSourceReleased.poke(false.B)
-    dut.io.loadReady.foreach(_.poke(true.B))
-    dut.io.loadDone.foreach(_.poke(false.B))
-    dut.io.computeDone.foreach(_.poke(false.B))
-    dut.io.cStoreDone.poke(false.B)
-    dut.io.a.command.ready.poke(true.B)
-    dut.io.a.done.valid.poke(false.B)
-    dut.io.a.done.bits.poke(true.B)
-  }
-
   it should "preserve dependencies, store order, shared transpose dispatch and release ordering" in {
     implicit val p: Parameters = TrMatrixStoreTestParams()
     ChiselDB.init(false)
     Constantin.init(false)
     test(new TrMatrixStoreControlHarness).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-      initialize(dut)
+      dut.io.command.valid.poke(false.B)
+      dut.io.op.poke(1.U)
+      dut.io.loadReady.foreach(_.poke(true.B))
+      dut.io.loadDone.foreach(_.poke(false.B))
+      dut.io.computeDone.foreach(_.poke(false.B))
+      dut.io.cStoreDone.poke(false.B)
+      for (port <- Seq(dut.io.a)) {
+        port.command.ready.poke(true.B)
+        port.done.valid.poke(false.B)
+        port.done.bits.poke(true.B)
+      }
       val events = mutable.ArrayBuffer.empty[String]
       val descriptors = mutable.ArrayBuffer.empty[(String, BigInt, BigInt, BigInt, Boolean)]
       def tick(cycles: Int = 1): Unit = for (_ <- 0 until cycles) {
-        val store = dut.io.a.command
-        if (store.valid.peek().litToBoolean && store.ready.peek().litToBoolean) {
-          events += "AS"
-          val command = store.bits
-          descriptors += (("AS", command.regId.peek().litValue, command.rows.peek().litValue,
-            command.columns.peek().litValue, command.transpose.peek().litToBoolean))
+        for ((port, name) <- Seq((dut.io.a, "AS"))) {
+          if (port.command.valid.peek().litToBoolean && port.command.ready.peek().litToBoolean) {
+            events += name
+            val command = port.command.bits
+            descriptors += ((name, command.regId.peek().litValue, command.rows.peek().litValue,
+              command.columns.peek().litValue, command.transpose.peek().litToBoolean))
+          }
         }
         if (dut.io.cStore.peek().litToBoolean) events += "CS"
         if (dut.io.compute.peek().litToBoolean) events += "MMA"
@@ -536,7 +531,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       }
       def lsu(reg: Int, store: Boolean = true, isB: Boolean = false,
           transpose: Boolean = false, acc: Boolean = false,
-          rows: Int = 64, columns: Int = 64, base: Long = 0x80000000L, stride: Long = 128): Unit = {
+          rows: Int = 64, columns: Int = 64): Unit = {
         dut.io.op.poke(1.U)
         val command = dut.io.command.bits
         command.ms.poke(reg.U)
@@ -545,8 +540,8 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
         command.isA.poke((!isB && !acc).B)
         command.isB.poke(isB.B)
         command.transpose.poke(transpose.B)
-        command.baseAddr.poke(base.U)
-        command.stride.poke(stride.U)
+        command.baseAddr.poke("h80000000".U)
+        command.stride.poke(128.U)
         command.row.poke(rows.U)
         command.column.poke(columns.U)
         command.widths.poke(0.U)
@@ -560,14 +555,14 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
         tick()
         dut.io.command.valid.poke(false.B)
       }
-      def finishTrStore(releaseSource: Boolean = true): Unit = {
-        val port = dut.io.a
-        port.sourceReleased.poke(releaseSource.B)
-        port.done.ready.expect(true.B)
-        port.done.valid.poke(true.B)
+      def complete(signals: Bool*): Unit = {
+        signals.foreach(_.poke(true.B))
         tick()
-        port.done.valid.poke(false.B)
-        port.sourceReleased.poke(false.B)
+        signals.foreach(_.poke(false.B))
+      }
+      def finishTrStore(): Unit = {
+        dut.io.a.done.ready.expect(true.B)
+        complete(dut.io.a.done.valid)
         tick(4)
       }
       def mma(dst: Int = 4): Unit = {
@@ -596,27 +591,21 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       tick(5)
       assert(events.toSeq == Seq("L0"))
       lsu(0)
-      lsu(1, isB = true, base = 0x80100000L)
+      lsu(1, isB = true)
       tick(6)
       assert(events.toSeq == Seq("L0"), "store overtook its load or an older store")
-      dut.io.loadDone(0).poke(true.B)
-      tick()
-      dut.io.loadDone(0).poke(false.B)
+      complete(dut.io.loadDone(0))
       tick(5)
       assert(events.toSeq == Seq("L0", "AS"))
       lsu(0, store = false)
-      lsu(2, store = false, isB = true, base = 0x80200000L)
+      lsu(2, store = false, isB = true)
       tick(5)
-      assert(events.last == "L0")
-      dut.io.loadDone(0).poke(true.B)
-      tick()
-      dut.io.loadDone(0).poke(false.B)
+      assert(events.toSeq == Seq("L0", "AS"))
       finishTrStore()
-      assert(events.count(_ == "AS") == 2 && events.count(_ == "L0") == 3)
-      dut.io.loadDone(0).poke(true.B)
-      tick()
-      dut.io.loadDone(0).poke(false.B)
+      assert(events.toSeq == Seq("L0", "AS", "AS"))
       finishTrStore()
+      assert(events.toSeq == Seq("L0", "AS", "AS", "L0", "L1"))
+      complete(dut.io.loadDone(0), dut.io.loadDone(1))
       lsu(3, isB = true, transpose = true, rows = 16, columns = 64)
       tick(5)
       assert(descriptors.last == (("AS", BigInt(3), BigInt(64), BigInt(16), true)))
@@ -635,21 +624,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.command.valid.poke(false.B)
       tick(5)
       assert(!events.contains("REL"))
-      val accLoadCount = events.count(_ == "L2")
-      lsu(4, store = false, acc = true, base = 0x80100000L)
-      tick(4)
-      assert(events.count(_ == "L2") == accLoadCount)
-      dut.io.cSourceReleased.poke(true.B)
-      tick()
-      dut.io.cSourceReleased.poke(false.B)
-      tick(4)
-      assert(events.count(_ == "L2") == accLoadCount + 1 && !events.contains("REL"))
-      dut.io.loadDone(2).poke(true.B)
-      tick()
-      dut.io.loadDone(2).poke(false.B)
-      dut.io.cStoreDone.poke(true.B)
-      tick()
-      dut.io.cStoreDone.poke(false.B)
+      complete(dut.io.cStoreDone)
       tick(5)
       assert(events.count(_ == "AS") == storesBeforeAccStoreDone + 1)
       assert(!events.contains("REL"), "release bypassed younger trStorer0 after accStorer0 completed")
@@ -661,96 +636,72 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       lsu(0)
       tick(5)
       assert(events.last == "MMA")
-      dut.io.computeDone(0).poke(true.B)
-      tick()
-      dut.io.computeDone(0).poke(false.B)
+      complete(dut.io.computeDone(0))
       tick(5)
       assert(events.last == "AS", "store should wait only for the matching compute reader")
-      dut.io.computeDone(1).poke(true.B)
-      tick()
-      dut.io.computeDone(1).poke(false.B)
-      dut.io.computeDone(2).poke(true.B)
-      tick()
-      dut.io.computeDone(2).poke(false.B)
+      complete(dut.io.computeDone(1))
+      complete(dut.io.computeDone(2))
       tick(5)
       val mmaCount = events.count(_ == "MMA")
       mma()
       assert(events.count(_ == "MMA") == mmaCount, "compute overlapped same-TR store")
-      val loadCount = events.count(_ == "L0")
       lsu(0, store = false)
-      dut.io.a.sourceReleased.poke(true.B)
-      tick()
-      dut.io.a.sourceReleased.poke(false.B)
+      finishTrStore()
+      assert(events.last == "MMA")
+      complete(dut.io.computeDone(0))
       tick(4)
-      assert(events.count(_ == "MMA") == mmaCount + 1)
-      assert(events.count(_ == "L0") == loadCount, "younger writer bypassed a live MMA reader")
-      finishTrStore(releaseSource = false)
-      assert(events.count(_ == "L0") == loadCount)
-      dut.io.computeDone.foreach(_.poke(true.B))
-      tick()
-      dut.io.computeDone.foreach(_.poke(false.B))
-      tick(5)
-      assert(events.count(_ == "L0") == loadCount + 1)
-      dut.io.loadDone(0).poke(true.B)
-      tick()
-      dut.io.loadDone(0).poke(false.B)
+      assert(events.last == "L0", "TR0 may be overwritten as soon as ADC finishes")
+      complete(dut.io.loadDone(0), dut.io.computeDone(1), dut.io.computeDone(2))
 
-      // An older MMA waiting for TR1 has no claim on TR0 yet.
-      lsu(1, store = false, base = 0x80100000L)
+      // A stalled MMA does not reserve TR0 while waiting for mzero TR1.
+      events.clear()
+      dut.io.op.poke(3.U)
+      dut.io.arith.md.poke(1.U)
+      dut.io.arith.opType.poke((0x6e << 2).U)
+      dut.io.command.valid.poke(true.B)
+      tick()
+      dut.io.command.valid.poke(false.B)
       mma()
-      val beforeBypass = events.count(_ == "AS")
       lsu(0)
       tick(5)
-      assert(events.count(_ == "AS") == beforeBypass + 1)
-      dut.io.loadDone(0).poke(true.B)
-      tick()
-      dut.io.loadDone(0).poke(false.B)
-      tick(4)
-      assert(events.count(_ == "MMA") == mmaCount + 1)
-      finishTrStore()
-      assert(events.count(_ == "MMA") == mmaCount + 2)
-      dut.io.computeDone.foreach(_.poke(true.B))
-      tick()
-      dut.io.computeDone.foreach(_.poke(false.B))
-
-      // TR2 and ACC1 are independent of mmacc acc2, tr1, tr0.
-      lsu(2, store = false)
-      lsu(5, store = false, acc = true)
-      tick(4)
-      assert(events.takeRight(2).toSeq == Seq("L0", "L2"))
-      mma(dst = 6)
-      assert(events.last == "MMA", "TR and ACC indices aliased across register files")
-      dut.io.loadDone(0).poke(true.B)
-      dut.io.loadDone(2).poke(true.B)
-      dut.io.computeDone.foreach(_.poke(true.B))
-      tick()
-      dut.io.loadDone.foreach(_.poke(false.B))
-      dut.io.computeDone.foreach(_.poke(false.B))
-      tick(4)
-
-      // A different register file and a different base can still alias a
-      // later row. Cross the page-tag wrap and delay the TR store ACK.
-      events.clear()
-      lsu(0, base = 0x8ffff000L, stride = 4096)
-      lsu(5, store = false, acc = true, base = 0x90001000L)
-      tick(5)
-      assert(events.toSeq == Seq("AS"))
-      dut.io.a.sourceReleased.poke(true.B)
-      tick()
-      dut.io.a.sourceReleased.poke(false.B)
-      tick(5)
-      assert(events.toSeq == Seq("AS"), "ACC load bypassed a TR store to the same row")
-      finishTrStore(releaseSource = false)
-      assert(events.toSeq == Seq("AS", "L2"))
-      lsu(3, isB = true, base = 0x90002000L)
-      tick(5)
-      assert(events.toSeq == Seq("AS", "L2"), "TR store overtook an overlapping ACC load")
-      dut.io.loadDone(2).poke(true.B)
-      tick()
-      dut.io.loadDone(2).poke(false.B)
+      assert(events.toSeq == Seq("L0", "AS"))
+      complete(dut.io.loadDone(0))
       tick(4)
       assert(events.last == "AS")
       finishTrStore()
+      assert(events.last == "MMA")
+      complete(dut.io.computeDone.toSeq: _*)
+
+      // TR2 and ACC1 are independent of mmacc acc2, tr1, tr0.
+      events.clear()
+      lsu(2, store = false)
+      lsu(5, store = false, acc = true)
+      mma(dst = 6)
+      assert(events.toSeq == Seq("L0", "L2", "MMA"))
+      complete(dut.io.computeDone.toSeq: _*)
+      complete(dut.io.loadDone(0))
+
+      // Memory order also applies across register files.
+      lsu(3)
+      tick(4)
+      assert(events.last == "MMA", "TR store overtook an ACC load")
+      complete(dut.io.loadDone(2))
+      lsu(4, store = false, acc = true)
+      tick(4)
+      assert(events.last == "AS", "ACC load overtook a TR store")
+      finishTrStore()
+      assert(events.last == "L2")
+      complete(dut.io.loadDone(2))
+
+      // An ACC store protects its source from arithmetic writers until done.
+      events.clear()
+      lsu(4, acc = true)
+      mma()
+      assert(events.toSeq == Seq("CS"))
+      complete(dut.io.cStoreDone)
+      tick(4)
+      assert(events.toSeq == Seq("CS", "MMA"))
+      complete(dut.io.computeDone.toSeq: _*)
     }
   }
   it should "prefer TL0, fall back to TL1 and preserve register owners and zero destinations" in {
@@ -758,7 +709,15 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
     ChiselDB.init(false)
     Constantin.init(false)
     test(new TrMatrixStoreControlHarness).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
-      initialize(dut)
+      dut.io.command.valid.poke(false.B)
+      dut.io.op.poke(1.U)
+      dut.io.loadReady.foreach(_.poke(true.B))
+      dut.io.loadDone.foreach(_.poke(false.B))
+      dut.io.computeDone.foreach(_.poke(false.B))
+      dut.io.cStoreDone.poke(false.B)
+      dut.io.a.command.ready.poke(true.B)
+      dut.io.a.done.valid.poke(false.B)
+      dut.io.a.done.bits.poke(true.B)
       val issued = mutable.ArrayBuffer.empty[(Int, Int, Int, Int, Boolean)]
       def tick(n: Int = 1): Unit = for (_ <- 0 until n) {
         for (unit <- 0 until 3 if dut.io.loads(unit).peek().litToBoolean) {
@@ -851,12 +810,10 @@ class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
           val ids = scala.collection.mutable.Set.empty[Int]
           var g = 0
           var outstanding = 0
-          var releaseCycle = -1
           var cycle = 0
           val total = outer * bytes / 64
           def payload(address: Int): BigInt = (BigInt(address) << 472) | (address ^ 0x154)
           while (addresses.size < total) {
-            io.sourceReleased.expect((cycle == releaseCycle).B)
             io.done.valid.expect(false.B)
             io.read.ready.poke((cycle % 7 != 4).B)
             io.result.valid.poke(pending.nonEmpty.B)
@@ -881,9 +838,7 @@ class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
                   port.bits.transpose.expect(trans.B); port.bits.sew.expect(sew.U)
                 }
               }
-              pending.enqueue((r,off))
-              g += 1
-              if (g == groups.size) releaseCycle = cycle + 1
+              pending.enqueue((r,off)); g += 1
             }
             for ((req, i) <- io.memory.Request.zipWithIndex if req.valid.peek().litToBoolean) {
               assert(i < lanes)
@@ -901,12 +856,9 @@ class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
             dut.clock.step(); cycle += 1; assert(cycle < 500)
           }
           assert(g == groups.size && pending.isEmpty && outstanding == total)
-          assert(releaseCycle < cycle)
-          io.sourceReleased.expect(false.B)
           io.result.valid.poke(false.B)
           dut.clock.step(3); io.done.valid.expect(false.B)
           while (outstanding > 0) {
-            io.sourceReleased.expect(false.B)
             val count = if (legacy) 1 else outstanding min io.memory.Response.length
             for ((ack, i) <- io.memory.Response.zipWithIndex) {
               val active = if (legacy) i == 0 else i >= io.memory.Response.length - count
@@ -918,22 +870,6 @@ class TrLineStorerSpec extends AnyFlatSpec with ChiselScalatestTester {
           dut.clock.step(); io.done.valid.expect(true.B)
           io.done.ready.poke(true.B); dut.clock.step(); io.done.ready.poke(false.B)
         }
-
-        // Empty stores release their source once, even under completion backpressure.
-        io.command.bits.rows.poke(0.U)
-        io.command.valid.poke(true.B)
-        io.command.ready.expect(true.B)
-        dut.clock.step()
-        io.command.valid.poke(false.B)
-        io.sourceReleased.expect(true.B)
-        io.read.valid.expect(false.B)
-        io.done.valid.expect(true.B)
-        dut.clock.step()
-        io.sourceReleased.expect(false.B)
-        io.done.valid.expect(true.B)
-        io.done.ready.poke(true.B)
-        dut.clock.step()
-        io.command.ready.expect(true.B)
       }
     }
   }

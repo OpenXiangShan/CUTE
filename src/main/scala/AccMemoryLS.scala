@@ -811,12 +811,11 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         advance(groups.io.deq.fire, sendRow, sendBeat, 0)
     }
 
-    val (storeDone, sourceReleased) = driveAccStore(
+    val storeDone = driveAccStore(
         true, memorystore_state === s_store_init, memorystore_state === s_store_working,
         IsStoreTranspose, StoreMatrixRegTensor_M, StoreMatrixRegTensor_N, StoreTensorBlockBaseAddr,
         ApplicationTensor_D_Stride_M, IsStoreConherent, StoreTraceTag, io.ToMatrixRegIO, io.StoreLocalMMUIO, HasScarhpadRead
     )
-    io.ConfigInfo.StoreSourceReleased := sourceReleased
     when(memorystore_state === s_store_init) { memorystore_state := s_store_working }
     when(storeDone) { memorystore_state := s_store_end }
     when(memorystore_state === s_store_end) {
@@ -851,7 +850,7 @@ trait AccStorePath { this: CuteModule =>
         reg: AccMemoryMatrixRegIO,
         memory: LocalMMUIO,
         wantRead: Bool
-    ): (Bool, Bool) = {
+    ): Bool = {
         val banks = AccMatrixRegNBanks
         val elements = outsideDataWidthByte / ResultWidthByte
         val chunks = elements / banks
@@ -984,11 +983,6 @@ trait AccStorePath { this: CuteModule =>
             ackCount := ackCount + PopCount(responses.map(_.fire))
             assert(ackCount <= sentCount && sentCount <= total, "ACC store transaction count mismatch")
         }
-        // Granted reads advance the cursors. Release the source when the last
-        // synchronous response is captured, even if memory ACKs are pending.
-        val allRead = working && Mux(joint, groupRow >= rows, cursors.map(_._1 >= rows).reduce(_ && _))
-        val sourceReleased = allRead && !RegNext(allRead, false.B)
-        val storeDone = working && ackCount === total && sentCount === total
-        (storeDone, sourceReleased)
+        working && ackCount === total && sentCount === total
     }
 }
