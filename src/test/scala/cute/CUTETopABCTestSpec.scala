@@ -10,6 +10,47 @@ import utility.{ChiselDB, Constantin, PerfCounterOptions, PerfCounterOptionsKey,
 import scala.collection.mutable
 
 object TrMatrixStoreTestParams {
+  def lsuData(
+    ms: Int,
+    isAcc: Boolean,
+    isA: Boolean,
+    isB: Boolean,
+    base: BigInt,
+    stride: BigInt,
+    row: Int = 128,
+    column: Int = 128,
+    width: Int = 0,
+    store: Boolean = false
+  ): BigInt = {
+    (BigInt(ms) << 122) |
+      (BigInt(if (store) 1 else 0) << 121) |
+      (BigInt(if (isAcc) 1 else 0) << 119) |
+      (BigInt(if (isA) 1 else 0) << 118) |
+      (BigInt(if (isB) 1 else 0) << 117) |
+      ((base & ((BigInt(1) << 48) - 1)) << 69) |
+      ((stride & ((BigInt(1) << 48) - 1)) << 21) |
+      (BigInt(row) << 12) |
+      (BigInt(column) << 3) |
+      BigInt(width)
+  }
+
+  def top(loaderConfig: String): Parameters = new Config((_, _, _) => {
+    case PerfCounterOptionsKey => PerfCounterOptions(
+      enablePerfPrint = false,
+      enablePerfDB = false,
+      perfLevel = XSPerfLevel.NORMAL,
+      perfDBHartID = 0)
+    case CuteParamsKey => CuteParams(
+      profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
+        Tensor_MN = 128,
+        Tensor_K = 64,
+        isa = MatrixIsaParams(enableInt8Int32 = true),
+        Debug = CuteDebugParams.NoDebug
+      ).withChannels(loaderConfig),
+      EnableDifftest = false
+    )
+  })
+
   def apply(banks: Int = 8, entryBytes: Int = 32): Parameters = new Config((_, _, _) => {
     case PerfCounterOptionsKey => PerfCounterOptions(
       enablePerfPrint = false,
@@ -46,27 +87,7 @@ class CUTETopABCTestSpec extends AnyFlatSpec with ChiselScalatestTester {
     )
   })
 
-  private def lsuData(
-    ms: Int,
-    isAcc: Boolean,
-    isA: Boolean,
-    isB: Boolean,
-    base: BigInt,
-    stride: BigInt,
-    row: Int = 128,
-    column: Int = 128,
-    width: Int = 0
-  ): BigInt = {
-    (BigInt(ms) << 122) |
-      (BigInt(if (isAcc) 1 else 0) << 119) |
-      (BigInt(if (isA) 1 else 0) << 118) |
-      (BigInt(if (isB) 1 else 0) << 117) |
-      ((base & ((BigInt(1) << 48) - 1)) << 69) |
-      ((stride & ((BigInt(1) << 48) - 1)) << 21) |
-      (BigInt(row) << 12) |
-      (BigInt(column) << 3) |
-      BigInt(width)
-  }
+  import TrMatrixStoreTestParams.lsuData
 
   it should "complete one concurrent A B C load group and report throughput" in {
     test(new CUTEV2Top).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
@@ -242,6 +263,114 @@ class CUTETopABCTestSpec extends AnyFlatSpec with ChiselScalatestTester {
   }
 }
 
+// Elaborate both backends together because SramProto caches definitions per JVM.
+class MatrixMemoryOrderHarness extends Module {
+  private def top(channels: String): CUTETopIO = {
+    implicit val p: Parameters = TrMatrixStoreTestParams.top(channels)
+    val port = IO(new CUTETopIO)
+    port <> Module(new CUTEV2Top).io
+    port
+  }
+
+  val legacy = top("TL0LTL1LAL0LTS0LAS0L")
+  val multi = top("TL08TL18AL08TS08AS08")
+}
+
+class MatrixMemoryOrderSpec extends AnyFlatSpec with ChiselScalatestTester {
+  behavior of "CUTE matrix memory ordering"
+
+  it should "reload stored TR and ACC data under request backpressure" in {
+    ChiselDB.init(false)
+    Constantin.init(false)
+    test(new MatrixMemoryOrderHarness).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+      dut.clock.setTimeout(5000)
+      for ((backend, port) <- Seq("legacy" -> dut.legacy, "multichannel" -> dut.multi)) {
+        val ctrl = port.ctrl2top
+        val memory = port.mmu2llc
+        val response = memory.Response.head
+        ctrl.reset.poke(false.B)
+        ctrl.mrelease.ready.poke(true.B)
+        memory.ConherentRequsetSourceID.valid.poke(false.B)
+        memory.nonConherentRequsetSourceID.valid.poke(false.B)
+        memory.Response.foreach(_.valid.poke(false.B))
+        response.bits.ReseponseConherent.poke(true.B)
+
+        def send(op: UInt, data: BigInt): Unit = {
+          ctrl.amuCtrl.bits.op.poke(op)
+          ctrl.amuCtrl.bits.data.poke(data.U)
+          ctrl.amuCtrl.valid.poke(true.B)
+          ctrl.amuCtrl.ready.expect(true.B)
+          dut.clock.step()
+          ctrl.amuCtrl.valid.poke(false.B)
+        }
+
+        for (acc <- Seq(false, true)) {
+          val reg = if (acc) 4 else 0
+          val address = 0x80000000L
+          val out = 0x80100000L
+          // One 64-byte row, either 64 TR bytes or 16 ACC words.
+          def access(base: Long, store: Boolean): Unit = {
+            val data = TrMatrixStoreTestParams.lsuData(reg, acc, isA = !acc, isB = false,
+              base = base, stride = 64, row = 1, column = if (acc) 16 else 64,
+              width = if (acc) 2 else 0, store = store)
+            send(Bundles.AmuCtrlIO.mlsOp(), data)
+          }
+          memory.Request.foreach(_.ready.poke(false.B))
+          send(Bundles.AmuCtrlIO.arithOp(), (reg << 9) | (0x6e << 2))
+          access(address, store = true)
+          access(address, store = false)
+          access(out, store = true)
+          send(Bundles.AmuCtrlIO.releaseOp(), 0)
+
+          // Start the stall at the first request, independent of mzero latency.
+          while (!memory.Request.exists(_.valid.peek().litToBoolean)) dut.clock.step()
+          dut.clock.step(12)
+          memory.Request.foreach(_.ready.poke(true.B))
+          val lines = mutable.Map(address -> BigInt("a5" * 64, 16))
+          val replies = mutable.Queue.empty[(Int, BigInt, BigInt)]
+          val transfers = mutable.ArrayBuffer.empty[(Long, Boolean)]
+          var cycle = 0
+          var firstAck = -1
+          var readAt = -1
+          while (!ctrl.mrelease.valid.peek().litToBoolean && cycle < 200) {
+            val replyDue = replies.headOption.exists(_._1 <= cycle)
+            response.valid.poke(replyDue.B)
+            if (replyDue) {
+              val (_, id, data) = replies.front
+              response.bits.ReseponseSourceID.poke(id.U)
+              response.bits.ReseponseData.poke(data.U)
+              if (response.ready.peek().litToBoolean) {
+                replies.dequeue()
+                if (firstAck < 0) firstAck = cycle
+              }
+            }
+            for (req <- memory.Request if req.valid.peek().litToBoolean) {
+              val addr = req.bits.RequestAddr.peek().litValue.toLong
+              val write = req.bits.RequestType_isWrite.peek().litToBoolean
+              transfers += ((addr, write))
+              if (write) lines(addr) = req.bits.RequestData.peek().litValue
+              else readAt = cycle
+              val data = if (write) BigInt(0) else lines(addr)
+              replies.enqueue((cycle + 8, req.bits.RequestSourceID.peek().litValue, data))
+            }
+            dut.clock.step()
+            cycle += 1
+          }
+          ctrl.mrelease.valid.expect(true.B)
+          assert(replies.isEmpty)
+          response.valid.poke(false.B)
+          dut.clock.step()
+          val file = if (acc) s"$backend ACC" else s"$backend TR"
+          assert(lines(address) == 0, s"$file initial store did not write zeros")
+          assert(lines(out) == 0, s"$file reloaded stale data: 0x${lines(out).toString(16)}")
+          assert(transfers.toSeq == Seq(address -> true, address -> false, out -> true))
+          assert(firstAck >= 0 && readAt > firstAck, s"$file read at $readAt, store ACK at $firstAck")
+        }
+      }
+    }
+  }
+}
+
 /** CUTE top-level A/B matrix-store integration in the existing top test file. */
 class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
   behavior of "CUTE A/B matrix-register store integration"
@@ -249,22 +378,7 @@ class TrMatrixStoreTopSpec extends AnyFlatSpec with ChiselScalatestTester {
   for (loaderConfig <- Seq("TL0LTL1LAL0LTS0LAS0L", "TL04TL14AL01TS01AS01", "TL0LTL14AL01TS02AS01",
     "TL08TL18AL08TS08AS08")) {
     it should s"round-trip A/B whole images and transpose through $loaderConfig" in {
-      implicit val p: Parameters = new Config((_, _, _) => {
-        case PerfCounterOptionsKey => PerfCounterOptions(
-          enablePerfPrint = false,
-          enablePerfDB = false,
-          perfLevel = XSPerfLevel.NORMAL,
-          perfDBHartID = 0)
-        case CuteParamsKey => CuteParams(
-          profile = CuteParams.CUTE_8Tops_128SCP.profile.copy(
-            Tensor_MN = 128,
-            Tensor_K = 64,
-            isa = MatrixIsaParams(enableInt8Int32 = true),
-            Debug = CuteDebugParams.NoDebug
-          ).withChannels(loaderConfig),
-          EnableDifftest = false
-        )
-      })
+      implicit val p: Parameters = TrMatrixStoreTestParams.top(loaderConfig)
       ChiselDB.init(false)
       Constantin.init(false)
       test(new CUTEV2Top).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>

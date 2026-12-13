@@ -45,7 +45,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   dontTouch(io)
 
   // Admit in order, issue the oldest ready task, and retire from the head.
-  // Dependencies track register lifetimes. Only issued readers reserve TR ports.
+  // Memory order is independent of register lifetimes and TR port occupancy.
   private val WinDepth = TaskCtrlIssueWindowDepth
   private val SlotIdxWidth = log2Ceil(WinDepth)
   private val WinCountWidth = log2Ceil(WinDepth + 1)
@@ -328,6 +328,19 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   private def decodeLsu(ctrl: AmuCtrlIO): AmuLsuIO = ctrl.data.asTypeOf(new AmuLsuIO)
   private def decodeArith(ctrl: AmuCtrlIO): AmuArithIO = ctrl.data.asTypeOf(new AmuArithIO)
   private def isMzeroLike(arith: AmuArithIO): Bool = arith.opType(8, 2) === "b1101110".U
+
+  // Bound each physical footprint without a rows * stride multiplier. Both
+  // dimensions fit in TileDimWidth, so even transposed tiles have < 512 rows.
+  // A page holds a maximum-width row including beat rounding (4 KiB for e64).
+  private def mayOverlap(a: AmuLsuIO, b: AmuLsuIO): Bool = {
+    val pageBits = TileDimWidth + log2Ceil(math.max(8, ResultWidthByte))
+    // Compare low page numbers modulo 2^16. Aliases only add dependencies.
+    // Keep the full stride bound so a large stride covers the entire ring.
+    def page(lsu: AmuLsuIO): UInt = lsu.baseAddr(pageBits + 15, pageBits)
+    // floor(512 * stride / page size), plus the base offset and final row.
+    def span(lsu: AmuLsuIO): UInt = (lsu.stride >> (pageBits - TileDimWidth)) +& 2.U
+    (page(b) - page(a) <= span(a)) || (page(a) - page(b) <= span(b))
+  }
 
   // ===================== Done handshakes (level-ready) =====================
   val trLoader0OwnerValid = fuTrLoader0.busy && slots(fuTrLoader0.ownerSlot).valid
@@ -1091,7 +1104,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     }
 
     val touched = access.src0 | access.src1 | access.dst
-    val needsStoreOrder = deqOpKind === TaskCtrlOpKind.Store || deqOpKind === TaskCtrlOpKind.Release
+    val deqIsStore = deqOpKind === TaskCtrlOpKind.Store
     // RAW and WAW wait for completion. WAR waits for the matching source read.
     val depCompleteBits = Wire(Vec(WinDepth, Bool()))
     val depSrc0Bits = Wire(Vec(WinDepth, Bool()))
@@ -1100,8 +1113,15 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       // Admission is in order. Every valid slot except the retiring head is older.
       val older = slots(j)
       val live = older.valid && !(retireFire && winHead === j.U)
-      val previous = slotPayloads(j).access
-      val ordered = older.opKind === TaskCtrlOpKind.Store && needsStoreOrder
+      val payload = slotPayloads(j)
+      val previous = payload.access
+      // Store source release only resolves register WAR. Potentially aliasing
+      // load/store pairs in either direction wait for memory completion.
+      val olderStore = older.opKind === TaskCtrlOpKind.Store
+      val olderLoad = payload.ctrl.isMls() && !olderStore
+      val loadStorePair = (olderStore && deqIsLoad) || (olderLoad && deqIsStore)
+      val ordered = (olderStore && (deqIsStore || deqIsRelease)) ||
+        (loadStorePair && mayOverlap(decodeLsu(payload.ctrl), deqLsu))
       depCompleteBits(j) := live && (ordered || (previous.dst & touched).orR)
       depSrc0Bits(j) := live && (previous.src0 & access.dst).orR
       depSrc1Bits(j) := live && (previous.src1 & access.dst).orR

@@ -536,7 +536,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       }
       def lsu(reg: Int, store: Boolean = true, isB: Boolean = false,
           transpose: Boolean = false, acc: Boolean = false,
-          rows: Int = 64, columns: Int = 64): Unit = {
+          rows: Int = 64, columns: Int = 64, base: Long = 0x80000000L, stride: Long = 128): Unit = {
         dut.io.op.poke(1.U)
         val command = dut.io.command.bits
         command.ms.poke(reg.U)
@@ -545,8 +545,8 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
         command.isA.poke((!isB && !acc).B)
         command.isB.poke(isB.B)
         command.transpose.poke(transpose.B)
-        command.baseAddr.poke("h80000000".U)
-        command.stride.poke(128.U)
+        command.baseAddr.poke(base.U)
+        command.stride.poke(stride.U)
         command.row.poke(rows.U)
         command.column.poke(columns.U)
         command.widths.poke(0.U)
@@ -596,7 +596,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       tick(5)
       assert(events.toSeq == Seq("L0"))
       lsu(0)
-      lsu(1, isB = true)
+      lsu(1, isB = true, base = 0x80100000L)
       tick(6)
       assert(events.toSeq == Seq("L0"), "store overtook its load or an older store")
       dut.io.loadDone(0).poke(true.B)
@@ -605,7 +605,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       tick(5)
       assert(events.toSeq == Seq("L0", "AS"))
       lsu(0, store = false)
-      lsu(2, store = false, isB = true)
+      lsu(2, store = false, isB = true, base = 0x80200000L)
       tick(5)
       assert(events.last == "L0")
       dut.io.loadDone(0).poke(true.B)
@@ -636,7 +636,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       tick(5)
       assert(!events.contains("REL"))
       val accLoadCount = events.count(_ == "L2")
-      lsu(4, store = false, acc = true)
+      lsu(4, store = false, acc = true, base = 0x80100000L)
       tick(4)
       assert(events.count(_ == "L2") == accLoadCount)
       dut.io.cSourceReleased.poke(true.B)
@@ -696,7 +696,7 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.loadDone(0).poke(false.B)
 
       // An older MMA waiting for TR1 has no claim on TR0 yet.
-      lsu(1, store = false)
+      lsu(1, store = false, base = 0x80100000L)
       mma()
       val beforeBypass = events.count(_ == "AS")
       lsu(0)
@@ -727,6 +727,30 @@ class TrMatrixStoreControlSpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.loadDone.foreach(_.poke(false.B))
       dut.io.computeDone.foreach(_.poke(false.B))
       tick(4)
+
+      // A different register file and a different base can still alias a
+      // later row. Cross the page-tag wrap and delay the TR store ACK.
+      events.clear()
+      lsu(0, base = 0x8ffff000L, stride = 4096)
+      lsu(5, store = false, acc = true, base = 0x90001000L)
+      tick(5)
+      assert(events.toSeq == Seq("AS"))
+      dut.io.a.sourceReleased.poke(true.B)
+      tick()
+      dut.io.a.sourceReleased.poke(false.B)
+      tick(5)
+      assert(events.toSeq == Seq("AS"), "ACC load bypassed a TR store to the same row")
+      finishTrStore(releaseSource = false)
+      assert(events.toSeq == Seq("AS", "L2"))
+      lsu(3, isB = true, base = 0x90002000L)
+      tick(5)
+      assert(events.toSeq == Seq("AS", "L2"), "TR store overtook an overlapping ACC load")
+      dut.io.loadDone(2).poke(true.B)
+      tick()
+      dut.io.loadDone(2).poke(false.B)
+      tick(4)
+      assert(events.last == "AS")
+      finishTrStore()
     }
   }
   it should "prefer TL0, fall back to TL1 and preserve register owners and zero destinations" in {
