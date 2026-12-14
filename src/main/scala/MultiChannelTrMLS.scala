@@ -12,7 +12,11 @@ private[cute] class MultiChannelTrLoader(unit: Int)(implicit p: Parameters)
     private val base = RegEnable(cfg.Tensor.baseVaddr, accept)
     private val requested = RegInit(0.U(countBits.W))
     private val fires = VecInit(io.LocalMMUIO.Request.map(_.fire))
-    private val countFires = if (FramedMemoryIssue) RegNext(fires.asUInt, 0.U(lanes.W)) else fires.asUInt
+    private val countFires = if (FramedMemoryIssue) {
+        val registered = RegInit(0.U(lanes.W))
+        registered := fires.asUInt
+        registered
+    } else fires.asUInt
     when (accept && !cfg.Is_Transpose) { requested := 0.U }
         .elsewhen (!transpose && countFires.orR) { requested := requested + PopCount(countFires) }
     io.perfProbe.loadTotalFired := requested
