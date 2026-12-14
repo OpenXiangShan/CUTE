@@ -97,22 +97,30 @@ private[cute] class MemoryHeadQueue[T <: Data](
   } else {
     val capacity = entries - 1
     val storage = Mem(capacity, chiselTypeOf(io.enq.bits))
-    val enqueuePointer = Counter(capacity)
-    val dequeuePointer = Counter(capacity)
+    val enqueuePointer = RegInit(1.U(capacity.W))
+    val dequeuePointer = RegInit(1.U(capacity.W))
     val tailCount = RegInit(0.U(log2Ceil(capacity + 1).W))
     val tailNonempty = RegInit(false.B)
     val tailSpace = RegInit(true.B)
     val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
     port.valid := tailNonempty
-    port.bits := storage(dequeuePointer.value)
+    port.bits := Mux1H(dequeuePointer, VecInit((0 until capacity).map(storage(_))))
     io.enq.ready := tailSpace
     io.count := tailCount +& headValid.asUInt
     val writeTail = push && (holdHead || tailNonempty)
     when(writeTail) {
-      storage(enqueuePointer.value) := io.enq.bits
-      enqueuePointer.inc()
+      for (slot <- 0 until capacity) {
+        when(enqueuePointer(slot)) { storage(slot) := io.enq.bits }
+      }
+      if (capacity > 1) {
+        enqueuePointer := Cat(enqueuePointer(capacity - 2, 0), enqueuePointer(capacity - 1))
+      }
     }
-    when(port.fire) { dequeuePointer.inc() }
+    when(port.fire) {
+      if (capacity > 1) {
+        dequeuePointer := Cat(dequeuePointer(capacity - 2, 0), dequeuePointer(capacity - 1))
+      }
+    }
     when(writeTail =/= port.fire) {
       tailCount := Mux(writeTail, tailCount + 1.U, tailCount - 1.U)
       tailNonempty := writeTail || tailCount =/= 1.U
@@ -121,6 +129,8 @@ private[cute] class MemoryHeadQueue[T <: Data](
     assert(tailNonempty === tailCount.orR)
     assert(tailSpace === (tailCount < capacity.U))
     assert(tailCount <= capacity.U)
+    assert(PopCount(enqueuePointer) === 1.U)
+    assert(PopCount(dequeuePointer) === 1.U)
     port
   }
 
