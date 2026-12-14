@@ -367,6 +367,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val waitReadAMask = UInt(WinDepth.W)
     val waitReadBMask = UInt(WinDepth.W)
     val opKind = TaskCtrlOpKind()
+    val storeAcc = Option.when(FramedMemoryIssue)(Bool())
   }
 
   class IssueWindowPayload(implicit p: Parameters) extends CuteBundle {
@@ -578,7 +579,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         TaskCtrlOpKind.LoadC.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
         TaskCtrlOpKind.ZeroAcc.asUInt -> (!fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady),
         TaskCtrlOpKind.ZeroTr.asUInt -> trLoadReady,
-        TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(slotPayload.entry.ctrl).isacc,
+        TaskCtrlOpKind.Store.asUInt -> Mux(slot.storeAcc.getOrElse(decodeLsu(slotPayload.entry.ctrl).isacc),
           !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady,
           !fuTrStorer0.busy),
         TaskCtrlOpKind.Compute.asUInt -> (!fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady && io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady),
@@ -694,10 +695,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   private def loadBeatCount(dim: UInt, widths: UInt): UInt = {
     val beatCount = (loadByteCount(dim, widths) + (outsideDataWidthByte - 1).U) >> log2Ceil(outsideDataWidthByte)
     beatCount.pad(MatrixRegMaxTensorDimBitSize)(MatrixRegMaxTensorDimBitSize - 1, 0)
-  }
-
-  private def loadHasTail(dim: UInt, widths: UInt): Bool = {
-    loadByteCount(dim, widths)(log2Ceil(outsideDataWidthByte) - 1, 0).orR
   }
 
   private def loadTailByteMask(dim: UInt, widths: UInt): UInt = {
@@ -872,14 +869,15 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         val regIdx = issueLsu.ms(1, 0)
         val matrixDimM = Mux(issueLsu.transpose, issueLsu.column, issueLsu.row)
         val matrixDimN = Mux(issueLsu.transpose, issueLsu.row, issueLsu.column)
-        val nVal = loadBeatCount(matrixDimN, issueLsu.widths)
+        val nVal = if (FramedMemoryIssue) issuePayload.trLoadBeats else loadBeatCount(matrixDimN, issueLsu.widths)
+        val tailBytes = if (FramedMemoryIssue) issuePayload.trTailBytes else loadTailByteMask(matrixDimN, issueLsu.widths)
 
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_Stride_M := issueLsu.stride
         io.accMemoryConfig.ApplicationTensor_C.BlockTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.dataType := loadDataType(issueLsu.widths)
-        io.accMemoryConfig.ApplicationTensor_C.HasTail := loadHasTail(matrixDimN, issueLsu.widths)
-        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := loadTailByteMask(matrixDimN, issueLsu.widths)
+        io.accMemoryConfig.ApplicationTensor_C.HasTail := tailBytes.orR
+        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := tailBytes
         io.accMemoryConfig.ApplicationTensor_C.N_Beat_Count := nVal
         io.accMemoryConfig.Conherent := true.B
         io.accMemoryConfig.LoadTaskInfo.Is_FullLoad := true.B
@@ -1257,6 +1255,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     newSlot.waitReadAMask := 0.U
     newSlot.waitReadBMask := 0.U
     newSlot.opKind := deqOpKind
+    newSlot.storeAcc.foreach(_ := deqLsu.isacc)
     newPayload.entry := deqEntry
     // A beat has a power-of-two number of elements at every supported EEW.
     // Derive both counts from the same unrounded element length before issue.
@@ -1272,6 +1271,13 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       newPayload.trLoadBeats := trFullBeats +& trTailNibbles.orR
       newPayload.trOddTail := trTailNibbles(0)
       newPayload.trTailBytes := (trTailNibbles >> 1) +& trTailNibbles(0)
+    }
+    if (FramedMemoryIssue) {
+      val innerDim = Mux(deqLsu.transpose, deqLsu.row, deqLsu.column)
+      when(deqOpKind === TaskCtrlOpKind.LoadC) {
+        newPayload.trLoadBeats := loadBeatCount(innerDim, deqLsu.widths)
+        newPayload.trTailBytes := loadTailByteMask(innerDim, deqLsu.widths)
+      }
     }
     newPayload.seqId := seqIdAlloc
     newPayload.fifoIdx := 0.U

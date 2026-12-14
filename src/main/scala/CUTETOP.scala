@@ -439,8 +439,30 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         asc.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
     }
 
-    // Default trLoader0 inputs.
-    trLoader0.io.ConfigInfo <> TaskCtrl.io.trLoader0Config
+    // FU ownership is reserved at issue and remains live until completion.
+    def connectTrLoadCommand(from: TrLoadTaskConfigIO, to: TrLoadTaskConfigIO): Unit = {
+        if (FramedMemoryIssue) {
+            val accept = from.MicroTaskValid && from.MicroTaskReady
+            from.MicroTaskReady := to.MicroTaskReady && !to.MicroTaskValid
+            to.MicroTaskValid := RegNext(accept, false.B)
+            to.Tensor := RegEnable(from.Tensor, accept)
+            to.LoadTaskInfo := RegEnable(from.LoadTaskInfo, accept)
+            to.MatrixRegTensor_M := RegEnable(from.MatrixRegTensor_M, accept)
+            to.MatrixRegTensor_K := RegEnable(from.MatrixRegTensor_K, accept)
+            to.MatrixRegId := RegEnable(from.MatrixRegId, accept)
+            to.Conherent := RegEnable(from.Conherent, accept)
+            to.Is_Transpose := RegEnable(from.Is_Transpose, accept)
+            to.PrefetchTaskId.zip(from.PrefetchTaskId).foreach { case (d, s) => d := RegEnable(s, accept) }
+            to.PrefetchStream.zip(from.PrefetchStream).foreach { case (d, s) => d := RegEnable(s, accept) }
+            to.pc.zip(from.pc).foreach { case (d, s) => d := RegEnable(s, accept) }
+            to.coreid.zip(from.coreid).foreach { case (d, s) => d := RegEnable(s, accept) }
+            from.MicroTaskEndValid := to.MicroTaskEndValid
+            to.MicroTaskEndReady := from.MicroTaskEndReady
+            when(to.MicroTaskValid) { assert(to.MicroTaskReady) }
+        } else to <> from
+    }
+
+    connectTrLoadCommand(TaskCtrl.io.trLoader0Config, trLoader0.io.ConfigInfo)
     if (!TrLoader0UseLegacyLoader) {
         connectWithResponseBridge(
             trLoader0.io.LocalMMUIO,
@@ -482,7 +504,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     }
 
     // Default trLoader1 inputs.
-    trLoader1.io.ConfigInfo <> TaskCtrl.io.trLoader1Config
+    connectTrLoadCommand(TaskCtrl.io.trLoader1Config, trLoader1.io.ConfigInfo)
     if (!TrLoader1UseLegacyLoader) {
         connectWithResponseBridge(
             trLoader1.io.LocalMMUIO,
@@ -525,7 +547,9 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     CDC.io.ConfigInfo <> TaskCtrl.io.CDC_MicroTask_Config
     CDC.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
 
-    trStorer0.io.command <> TaskCtrl.io.trStorer0.command
+    if (FramedMemoryIssue) {
+        trStorer0.io.command <> Queue(TaskCtrl.io.trStorer0.command, 1)
+    } else trStorer0.io.command <> TaskCtrl.io.trStorer0.command
     trStorer0.io.done <> TaskCtrl.io.trStorer0.done
     connectLoaderRequests(trStorer0.io.memory, MMU.io.trStorer0Memory, TrMatrixRegNBanks)
     if (TrStorer0UseLegacyLoader) {
@@ -544,7 +568,37 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     }
 
     // Default accMemory inputs.
-    accMemory.io.ConfigInfo <> TaskCtrl.io.accMemoryConfig
+    if (FramedMemoryIssue) {
+        val from = TaskCtrl.io.accMemoryConfig
+        val to = accMemory.io.ConfigInfo
+        val load = from.LoadMicroTaskValid && from.LoadMicroTaskReady
+        val store = from.StoreMicroTaskValid && from.StoreMicroTaskReady
+        val accept = load || store
+        from.LoadMicroTaskReady := to.LoadMicroTaskReady && !to.LoadMicroTaskValid
+        from.StoreMicroTaskReady := to.StoreMicroTaskReady && !to.StoreMicroTaskValid
+        to.LoadMicroTaskValid := RegNext(load, false.B)
+        to.StoreMicroTaskValid := RegNext(store, false.B)
+        to.ApplicationTensor_C := RegEnable(from.ApplicationTensor_C, load)
+        to.ApplicationTensor_D := RegEnable(from.ApplicationTensor_D, store)
+        to.LoadTaskInfo := RegEnable(from.LoadTaskInfo, load)
+        to.Conherent := RegEnable(from.Conherent, accept)
+        to.Is_Transpose := RegEnable(from.Is_Transpose, accept)
+        to.MatrixRegTensor_M := RegEnable(from.MatrixRegTensor_M, accept)
+        to.MatrixRegTensor_N := RegEnable(from.MatrixRegTensor_N, accept)
+        to.MatrixRegId := RegEnable(from.MatrixRegId, accept)
+        to.PrefetchTaskId.zip(from.PrefetchTaskId).foreach { case (d, s) => d := RegEnable(s, load) }
+        to.PrefetchStream.zip(from.PrefetchStream).foreach { case (d, s) => d := RegEnable(s, load) }
+        to.StoreTraceTag.zip(from.StoreTraceTag).foreach { case (d, s) => d := RegEnable(s, store) }
+        to.pc.zip(from.pc).foreach { case (d, s) => d := RegEnable(s, accept) }
+        to.coreid.zip(from.coreid).foreach { case (d, s) => d := RegEnable(s, accept) }
+        from.LoadMicroTaskEndValid := to.LoadMicroTaskEndValid
+        to.LoadMicroTaskEndReady := from.LoadMicroTaskEndReady
+        from.StoreMicroTaskEndValid := to.StoreMicroTaskEndValid
+        to.StoreMicroTaskEndReady := from.StoreMicroTaskEndReady
+        assert(!load || !store)
+        when(to.LoadMicroTaskValid) { assert(to.LoadMicroTaskReady) }
+        when(to.StoreMicroTaskValid) { assert(to.StoreMicroTaskReady) }
+    } else accMemory.io.ConfigInfo <> TaskCtrl.io.accMemoryConfig
     accMemory.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
     if (!AccLoader0UseLegacyLoader) {
         connectWithResponseBridge(
