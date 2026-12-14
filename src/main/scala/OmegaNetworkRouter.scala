@@ -13,103 +13,126 @@ class RoutedResponse(val dataWidth: Int, val sourceIdWidth: Int) extends Bundle 
   val coherent = Bool()
 }
 
+private[cute] class OmegaResponseStageQueue(dataWidth: Int, sourceIdWidth: Int) extends Module {
+  private class RouteHeader extends Bundle {
+    val sourceId = UInt(sourceIdWidth.W)
+    val coherent = Bool()
+  }
+
+  val io = IO(new QueueIO(new RoutedResponse(dataWidth, sourceIdWidth), 2))
+  private val payload = Module(new MemoryHeadQueue(UInt(dataWidth.W), entries = 2)).io
+  private val tailHeader = Reg(new RouteHeader)
+  private val readPointer = RegInit(false.B)
+  private val writePointer = RegInit(false.B)
+  private val count = RegInit(0.U(2.W))
+  private val routeHead = Reg(new RouteHeader)
+
+  payload.enq.valid := io.enq.valid
+  payload.enq.bits := io.enq.bits.data
+  io.enq.ready := payload.enq.ready && count =/= 2.U
+  payload.deq.ready := io.deq.ready
+  io.deq.valid := payload.deq.valid
+  io.deq.bits.data := payload.deq.bits
+  io.deq.bits.sourceId := routeHead.sourceId
+  io.deq.bits.coherent := routeHead.coherent
+  io.count := count
+
+  private val push = io.enq.fire
+  private val pop = io.deq.fire
+  private val promote = pop && count === 2.U
+  private val direct = push && (readPointer === writePointer || pop)
+
+  when(push) {
+    when(readPointer =/= writePointer && !pop) {
+      tailHeader.sourceId := io.enq.bits.sourceId
+      tailHeader.coherent := io.enq.bits.coherent
+    }
+    writePointer := !writePointer
+  }
+  when(pop) { readPointer := !readPointer }
+  when(promote) {
+    routeHead := tailHeader
+  }.elsewhen(direct) {
+    routeHead.sourceId := io.enq.bits.sourceId
+    routeHead.coherent := io.enq.bits.coherent
+  }
+  when(push =/= pop) {
+    count := Mux(push, count + 1.U, count - 1.U)
+  }
+
+  assert(count <= 2.U)
+  assert((readPointer ^ writePointer) === (count === 1.U))
+  assert(payload.enq.ready === (count =/= 2.U))
+  assert(payload.deq.valid === count.orR)
+}
+
 /** Fixed head with the non-flowing, non-pipelined Queue handshake. */
 private[cute] class MemoryHeadQueue[T <: Data](
   gen: T,
-  entries: Int = 2,
-  rotateTwoSlot: Boolean = false
+  entries: Int = 2
 ) extends Module {
   require(entries >= 2)
-  require(!rotateTwoSlot || entries == 2)
   val io = IO(new QueueIO(gen, entries))
-  if (rotateTwoSlot) {
-    val slots = Reg(Vec(2, chiselTypeOf(io.enq.bits)))
-    val headSelect = RegInit(false.B)
-    val count = RegInit(0.U(2.W))
-    val push = io.enq.fire
-    val pop = io.deq.fire
+  val head = Reg(chiselTypeOf(io.enq.bits))
+  val headValid = RegInit(false.B)
+  io.deq.valid := headValid
+  io.deq.bits := head
 
-    io.deq.valid := count =/= 0.U
-    io.deq.bits := Mux(headSelect, slots(1), slots(0))
-    io.enq.ready := count =/= 2.U
-    io.count := count
+  val push = io.enq.fire
+  val pop = io.deq.fire
+  val holdHead = headValid && !pop
+  val tail = if (entries == 2) {
+    val spill = Reg(chiselTypeOf(io.enq.bits))
+    val spillValid = RegInit(false.B)
+    val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
+    port.valid := spillValid
+    port.bits := spill
+    io.enq.ready := !spillValid
+    io.count := Cat(spillValid, headValid && !spillValid)
 
-    val writeCurrent = push && (count === 0.U || pop)
-    val writeOther = push && count === 1.U && !pop
-    val writeSlot0 = (writeCurrent && !headSelect) || (writeOther && headSelect)
-    val writeSlot1 = (writeCurrent && headSelect) || (writeOther && !headSelect)
-    when(writeSlot0) { slots(0) := io.enq.bits }
-    when(writeSlot1) { slots(1) := io.enq.bits }
-    when(pop && count === 2.U) {
-      headSelect := !headSelect
-    }
-    when(push =/= pop) {
-      count := Mux(push, count + 1.U, count - 1.U)
-    }
-    assert(count <= 2.U)
-    assert(io.deq.valid === count.orR)
+    val writeSpill = push && holdHead
+    when(writeSpill) { spill := io.enq.bits }
+    spillValid := (spillValid && !port.fire) || writeSpill
+    port
   } else {
-    val head = Reg(chiselTypeOf(io.enq.bits))
-    val headValid = RegInit(false.B)
-    io.deq.valid := headValid
-    io.deq.bits := head
-
-    val push = io.enq.fire
-    val pop = io.deq.fire
-    val holdHead = headValid && !pop
-    val tail = if (entries == 2) {
-      val spill = Reg(chiselTypeOf(io.enq.bits))
-      val spillValid = RegInit(false.B)
-      val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
-      port.valid := spillValid
-      port.bits := spill
-      io.enq.ready := !spillValid
-      io.count := Cat(spillValid, headValid && !spillValid)
-
-      val writeSpill = push && holdHead
-      when(writeSpill) { spill := io.enq.bits }
-      spillValid := (spillValid && !port.fire) || writeSpill
-      port
-    } else {
-      val capacity = entries - 1
-      val storage = Mem(capacity, chiselTypeOf(io.enq.bits))
-      val enqueuePointer = Counter(capacity)
-      val dequeuePointer = Counter(capacity)
-      val tailCount = RegInit(0.U(log2Ceil(capacity + 1).W))
-      val tailNonempty = RegInit(false.B)
-      val tailSpace = RegInit(true.B)
-      val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
-      port.valid := tailNonempty
-      port.bits := storage(dequeuePointer.value)
-      io.enq.ready := tailSpace
-      io.count := tailCount +& headValid.asUInt
-      val writeTail = push && (holdHead || tailNonempty)
-      when(writeTail) {
-        storage(enqueuePointer.value) := io.enq.bits
-        enqueuePointer.inc()
-      }
-      when(port.fire) { dequeuePointer.inc() }
-      when(writeTail =/= port.fire) {
-        tailCount := Mux(writeTail, tailCount + 1.U, tailCount - 1.U)
-        tailNonempty := writeTail || tailCount =/= 1.U
-        tailSpace := !writeTail || tailCount =/= (capacity - 1).U
-      }
-      assert(tailNonempty === tailCount.orR)
-      assert(tailSpace === (tailCount < capacity.U))
-      assert(tailCount <= capacity.U)
-      port
+    val capacity = entries - 1
+    val storage = Mem(capacity, chiselTypeOf(io.enq.bits))
+    val enqueuePointer = Counter(capacity)
+    val dequeuePointer = Counter(capacity)
+    val tailCount = RegInit(0.U(log2Ceil(capacity + 1).W))
+    val tailNonempty = RegInit(false.B)
+    val tailSpace = RegInit(true.B)
+    val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
+    port.valid := tailNonempty
+    port.bits := storage(dequeuePointer.value)
+    io.enq.ready := tailSpace
+    io.count := tailCount +& headValid.asUInt
+    val writeTail = push && (holdHead || tailNonempty)
+    when(writeTail) {
+      storage(enqueuePointer.value) := io.enq.bits
+      enqueuePointer.inc()
     }
-
-    tail.ready := pop
-    val promoteTail = tail.fire
-    val writeHead = push && !holdHead && !tail.valid
-    when(promoteTail || writeHead) {
-      head := Mux(promoteTail, tail.bits, io.enq.bits)
+    when(port.fire) { dequeuePointer.inc() }
+    when(writeTail =/= port.fire) {
+      tailCount := Mux(writeTail, tailCount + 1.U, tailCount - 1.U)
+      tailNonempty := writeTail || tailCount =/= 1.U
+      tailSpace := !writeTail || tailCount =/= (capacity - 1).U
     }
-    headValid := holdHead || tail.valid || writeHead
-    assert(!tail.valid || headValid)
-    assert(!(tail.fire && writeHead))
+    assert(tailNonempty === tailCount.orR)
+    assert(tailSpace === (tailCount < capacity.U))
+    assert(tailCount <= capacity.U)
+    port
   }
+
+  tail.ready := pop
+  val promoteTail = tail.fire
+  val writeHead = push && !holdHead && !tail.valid
+  when(promoteTail || writeHead) {
+    head := Mux(promoteTail, tail.bits, io.enq.bits)
+  }
+  headValid := holdHead || tail.valid || writeHead
+  assert(!tail.valid || headValid)
+  assert(!(tail.fire && writeHead))
 }
 
 class OmegaRouteToken(val laneCount: Int) extends Bundle {
@@ -455,7 +478,7 @@ class OmegaResponseRouter(
       Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth), holdStalledOutput = true))
     }
     val cuts = Seq.tabulate(stageCount - 1, n) { (stage, lane) =>
-      Module(new MemoryHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth), rotateTwoSlot = true))
+      Module(new OmegaResponseStageQueue(dataWidth, sourceIdWidth))
         .suggestName(s"stage${stage + 1}_lane${lane}_queue")
     }
 
