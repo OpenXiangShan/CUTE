@@ -14,48 +14,80 @@ class RoutedResponse(val dataWidth: Int, val sourceIdWidth: Int) extends Bundle 
 }
 
 /** Fixed head with the non-flowing, non-pipelined Queue handshake. */
-private[cute] class MemoryHeadQueue[T <: Data](gen: T, entries: Int = 2) extends Module {
+private[cute] class MemoryHeadQueue[T <: Data](
+  gen: T,
+  entries: Int = 2,
+  rotateTwoSlot: Boolean = false
+) extends Module {
   require(entries >= 2)
+  require(!rotateTwoSlot || entries == 2)
   val io = IO(new QueueIO(gen, entries))
-  val head = Reg(chiselTypeOf(io.enq.bits))
-  val headValid = RegInit(false.B)
+  if (rotateTwoSlot) {
+    val slots = Reg(Vec(2, chiselTypeOf(io.enq.bits)))
+    val headSelect = RegInit(false.B)
+    val count = RegInit(0.U(2.W))
+    val push = io.enq.fire
+    val pop = io.deq.fire
 
-  io.deq.valid := headValid
-  io.deq.bits := head
+    io.deq.valid := count =/= 0.U
+    io.deq.bits := Mux(headSelect, slots(1), slots(0))
+    io.enq.ready := count =/= 2.U
+    io.count := count
 
-  val push = io.enq.fire
-  val pop = io.deq.fire
-  val holdHead = headValid && !pop
-  val tail = if (entries == 2) {
-    val spill = Reg(chiselTypeOf(io.enq.bits))
-    val spillValid = RegInit(false.B)
-    val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
-    port.valid := spillValid
-    port.bits := spill
-    io.enq.ready := !spillValid
-    io.count := Cat(spillValid, headValid && !spillValid)
-
-    val writeSpill = push && holdHead
-    when(writeSpill) { spill := io.enq.bits }
-    spillValid := (spillValid && !port.fire) || writeSpill
-    port
+    val writeCurrent = push && (count === 0.U || pop)
+    val writeOther = push && count === 1.U && !pop
+    val writeSlot0 = (writeCurrent && !headSelect) || (writeOther && headSelect)
+    val writeSlot1 = (writeCurrent && headSelect) || (writeOther && !headSelect)
+    when(writeSlot0) { slots(0) := io.enq.bits }
+    when(writeSlot1) { slots(1) := io.enq.bits }
+    when(pop && count === 2.U) {
+      headSelect := !headSelect
+    }
+    when(push =/= pop) {
+      count := Mux(push, count + 1.U, count - 1.U)
+    }
+    assert(count <= 2.U)
+    assert(io.deq.valid === count.orR)
   } else {
-    val queue = Module(new Queue(gen, entries - 1))
-    io.enq.ready := queue.io.enq.ready
-    io.count := queue.io.count +& headValid.asUInt
-    queue.io.enq.valid := io.enq.valid && (holdHead || queue.io.deq.valid)
-    queue.io.enq.bits := io.enq.bits
-    queue.io.deq
-  }
+    val head = Reg(chiselTypeOf(io.enq.bits))
+    val headValid = RegInit(false.B)
+    io.deq.valid := headValid
+    io.deq.bits := head
 
-  tail.ready := pop
-  val writeHead = push && !holdHead && !tail.valid
-  when(tail.fire || writeHead) {
-    head := Mux(tail.valid, tail.bits, io.enq.bits)
+    val push = io.enq.fire
+    val pop = io.deq.fire
+    val holdHead = headValid && !pop
+    val tail = if (entries == 2) {
+      val spill = Reg(chiselTypeOf(io.enq.bits))
+      val spillValid = RegInit(false.B)
+      val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
+      port.valid := spillValid
+      port.bits := spill
+      io.enq.ready := !spillValid
+      io.count := Cat(spillValid, headValid && !spillValid)
+
+      val writeSpill = push && holdHead
+      when(writeSpill) { spill := io.enq.bits }
+      spillValid := (spillValid && !port.fire) || writeSpill
+      port
+    } else {
+      val queue = Module(new Queue(gen, entries - 1))
+      io.enq.ready := queue.io.enq.ready
+      io.count := queue.io.count +& headValid.asUInt
+      queue.io.enq.valid := io.enq.valid && (holdHead || queue.io.deq.valid)
+      queue.io.enq.bits := io.enq.bits
+      queue.io.deq
+    }
+
+    tail.ready := pop
+    val writeHead = push && !holdHead && !tail.valid
+    when(tail.fire || writeHead) {
+      head := Mux(tail.valid, tail.bits, io.enq.bits)
+    }
+    headValid := holdHead || tail.valid || writeHead
+    assert(!tail.valid || headValid)
+    assert(!(tail.fire && writeHead))
   }
-  headValid := holdHead || tail.valid || writeHead
-  assert(!tail.valid || headValid)
-  assert(!(tail.fire && writeHead))
 }
 
 class OmegaRouteToken(val laneCount: Int) extends Bundle {
@@ -401,7 +433,7 @@ class OmegaResponseRouter(
       Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth), holdStalledOutput = true))
     }
     val cuts = Seq.tabulate(stageCount - 1, n) { (stage, lane) =>
-      Module(new MemoryHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
+      Module(new MemoryHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth), rotateTwoSlot = true))
         .suggestName(s"stage${stage + 1}_lane${lane}_queue")
     }
 
