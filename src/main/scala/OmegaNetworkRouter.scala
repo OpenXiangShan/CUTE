@@ -71,12 +71,33 @@ private[cute] class MemoryHeadQueue[T <: Data](
       spillValid := (spillValid && !port.fire) || writeSpill
       port
     } else {
-      val queue = Module(new Queue(gen, entries - 1))
-      io.enq.ready := queue.io.enq.ready
-      io.count := queue.io.count +& headValid.asUInt
-      queue.io.enq.valid := io.enq.valid && (holdHead || queue.io.deq.valid)
-      queue.io.enq.bits := io.enq.bits
-      queue.io.deq
+      val capacity = entries - 1
+      val storage = Mem(capacity, chiselTypeOf(io.enq.bits))
+      val enqueuePointer = Counter(capacity)
+      val dequeuePointer = Counter(capacity)
+      val tailCount = RegInit(0.U(log2Ceil(capacity + 1).W))
+      val tailNonempty = RegInit(false.B)
+      val tailSpace = RegInit(true.B)
+      val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
+      port.valid := tailNonempty
+      port.bits := storage(dequeuePointer.value)
+      io.enq.ready := tailSpace
+      io.count := tailCount +& headValid.asUInt
+      val writeTail = push && (holdHead || tailNonempty)
+      when(writeTail) {
+        storage(enqueuePointer.value) := io.enq.bits
+        enqueuePointer.inc()
+      }
+      when(port.fire) { dequeuePointer.inc() }
+      when(writeTail =/= port.fire) {
+        tailCount := Mux(writeTail, tailCount + 1.U, tailCount - 1.U)
+        tailNonempty := writeTail || tailCount =/= 1.U
+        tailSpace := !writeTail || tailCount =/= (capacity - 1).U
+      }
+      assert(tailNonempty === tailCount.orR)
+      assert(tailSpace === (tailCount < capacity.U))
+      assert(tailCount <= capacity.U)
+      port
     }
 
     tail.ready := pop
