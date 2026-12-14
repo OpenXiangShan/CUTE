@@ -38,6 +38,33 @@ object OmegaTopology {
     destinationLane(stageCount(laneCount) - 1 - stageIndex)
   }
 
+  /** Two deterministic routes conflict if they use the same input or share a switch output. */
+  def routeConflicts(inputs: Seq[UInt], destinations: Seq[UInt], laneCount: Int): Vec[Vec[Bool]] = {
+    require(inputs.size == destinations.size && isPow2(laneCount))
+    val width = stageCount(laneCount)
+    val outputs = inputs.zip(destinations).map { case (input, destination) =>
+      var position = input
+      (0 until width).map { stage =>
+        val output = (position & ((laneCount - 1) ^ 1).U) | routeBit(destination, laneCount, stage)
+        position = if (width == 1) output else Cat(output(width - 2, 0), output(width - 1))
+        output
+      }
+    }
+    val conflicts = Wire(Vec(inputs.size, Vec(inputs.size, Bool())))
+    for (i <- inputs.indices) {
+      conflicts(i)(i) := false.B
+      for (j <- 0 until i) {
+        val sharedOutput = outputs(i).zip(outputs(j)).map { case (a, b) => a === b }
+          .reduceOption(_ || _).getOrElse(false.B)
+        val conflict = inputs(i) === inputs(j) ||
+          (inputs(i) < laneCount.U && inputs(j) < laneCount.U && sharedOutput)
+        conflicts(i)(j) := conflict
+        conflicts(j)(i) := conflict
+      }
+    }
+    conflicts
+  }
+
   /**
     * Predict the origins accepted by an Omega fabric when every exposed output is ready.
     * Tokens are removed at the exact stage where the router's static switch arbitration
