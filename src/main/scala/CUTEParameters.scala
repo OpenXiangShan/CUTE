@@ -276,6 +276,7 @@ final case class CuteProfile(
   ResponseBridgeQueueDepth: Int = 8,
   AccStorer0DirectAckCountMode: Boolean = true,
   EnableOmegaInputQueue: Boolean = true,
+  FramedMemoryIssue: Boolean = false,
   Debug: CuteDebugParams = CuteDebugParams.NoDebug
 ) {
   require(Tensor_MN > 0 && Matrix_MN > 0 && isPow2(Tensor_MN) && isPow2(Matrix_MN) && Tensor_MN % Matrix_MN == 0,
@@ -347,7 +348,7 @@ object CuteProfile {
   val Tiny = Minimal.copy(isa = CuteIsa.Fp8Bf16)
   private val eight = ParameterizedLoaderMode(8)
   val DefaultFullBandwidth = Default.copy(channels = LoaderBridgeChannelConfig(trLoader0 = eight, trLoader1 = eight,
-    accLoader0 = eight, trStore = eight, accStorer0 = eight))
+    accLoader0 = eight, trStore = eight, accStorer0 = eight), FramedMemoryIssue = true)
   val DefaultMediumBandwidth = Default.copy(channels = Default.channels.copy(accLoader0 = ParameterizedLoaderMode(2), accStorer0 = eight))
   val DefaultPrefetch = Default.copy(prefetch = Some(CutePrefetch()))
   val DefaultOnlyPrefetch = Default.copy(prefetch = Some(CutePrefetch(matrixOnly = true)))
@@ -712,6 +713,11 @@ case class CuteParams(
     val AccStorer0RouteDescriptor = ResponseChannelHelper.LoaderRouteDescriptor(
       "CStore", AccStorer0ChannelMode, AccMatrixRegNBanks, log2Ceil(AccMatrixRegBankNEntries))
 
+    require(!profile.FramedMemoryIssue ||
+      (L2NBanks == 8 && Matrix_MN == 8 && outsideDataWidth == 512 &&
+        Seq(TrLoader0ChannelMode, TrLoader1ChannelMode, AccLoader0ChannelMode, AccStorer0ChannelMode)
+          .forall(_.responseChannelCount == 8)), "framed memory issue requires the full eight-lane topology")
+
     require(L2NBanks > 0 && isPow2(L2NBanks), s"L2NBanks ($L2NBanks) must be a positive power of two")
     if (L2NBanks == 8 && parsedLoaderBridgeChannelConfig.copy(trStore = ResponseChannelHelper.LegacyLoaderMode) ==
       ResponseChannelHelper.LoaderBridgeChannelConfig(
@@ -873,6 +879,7 @@ trait HasCuteParams {
     def DifftestAsyncClockName = cuteParams.DifftestAsyncClockName
     def L2NBanks = cuteParams.L2NBanks
     def EnableOmegaInputQueue = cuteParams.EnableOmegaInputQueue
+    def FramedMemoryIssue: Boolean = cuteParams.profile.FramedMemoryIssue
     def abBatchSchedule: ABBatchSchedule = cuteParams.profile.abBatchSchedule
     def parsedLoaderBridgeChannelConfig = cuteParams.parsedLoaderBridgeChannelConfig
     def TrLoader0ChannelMode = cuteParams.TrLoader0ChannelMode
