@@ -1,0 +1,83 @@
+# Follow XSAI's retention policy for CUTE-Test run_id-run_attempt directories.
+name: CUTE-Test Logrotate
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview changes without archiving or deleting results
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: cute-test-logrotate
+  cancel-in-progress: false
+
+jobs:
+  logrotate:
+    runs-on: cute-eda
+    steps:
+      - name: Archive after 7 days and remove after 14 days
+        shell: bash
+        env:
+          ROOT: /nfs/home/cirunner/ci-runner-cute/state/cute-test
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          if [[ -L "$ROOT" ]]; then
+            echo "::error::Refusing a symlink as the CUTE-Test result root"
+            exit 1
+          fi
+          if [[ ! -d "$ROOT" ]]; then
+            echo "No CUTE-Test results to rotate"
+            exit 0
+          fi
+          cd -- "$ROOT"
+
+          run='\./[0-9]+-[0-9]+'
+          find . -maxdepth 1 -regextype posix-extended -type d -regex "$run" \
+            -mmin +10080 ! -mmin +20160 -print0 |
+          while IFS= read -r -d '' dir; do
+            if [[ -z "$(ls -A -- "$dir")" ]]; then
+              if [[ "$DRY_RUN" == true ]]; then
+                echo "[DRY_RUN] Would remove empty directory $dir"
+              else
+                rmdir -- "$dir"
+              fi
+              continue
+            fi
+            archive="$dir.tar.zst"
+            if [[ -e "$archive" || -L "$archive" ]]; then
+              echo "::warning::Skipping $dir because $archive already exists"
+              continue
+            fi
+            if [[ "$DRY_RUN" == true ]]; then
+              echo "[DRY_RUN] Would archive and remove $dir"
+              continue
+            fi
+            echo "Archiving $dir"
+            tmp=$(mktemp "$archive.tmp.XXXXXXXX")
+            trap 'rm -f -- "$tmp"' ERR
+            tar -I 'zstd -19 -T0' -cf "$tmp" -- "${dir#./}"
+            chmod 640 "$tmp"
+            # Compression must not restart the 14-day retention window.
+            touch -r "$dir" "$tmp"
+            mv -T -- "$tmp" "$archive"
+            trap - ERR
+            rm -rf -- "$dir"
+          done
+
+          find . -maxdepth 1 -regextype posix-extended -mmin +20160 \
+            \( -type d -regex "$run" -o -type f -regex "${run}[.]tar[.]zst" \) -print0 |
+          while IFS= read -r -d '' entry; do
+            if [[ "$DRY_RUN" == true ]]; then
+              echo "[DRY_RUN] Would remove $entry"
+            else
+              echo "Removing $entry"
+              rm -rf -- "$entry"
+            fi
+          done
