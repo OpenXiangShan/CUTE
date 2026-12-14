@@ -159,7 +159,7 @@ private[cute] class TrLineWrite(rows: Int, rowBytes: Int, beatBytes: Int = 64) e
   * logical positions or access other banks.
   */
 private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, lanes: Int,
-    bankedInputs: Boolean = false, beatBytes: Int = 64) extends Module {
+    bankedInputs: Boolean = false, beatBytes: Int = 64, registerWrites: Boolean = false) extends Module {
     require(Set(1, 2, 4, 8)(lanes))
     private val layout = new TrXorLayout(rows, rowBytes, m, d, beatBytes)
     val io = IO(new Bundle {
@@ -225,15 +225,18 @@ private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, 
     for ((head, grant) <- io.heads.zip(selected)) head.ready := io.enable && grant
     for ((port, bank) <- io.writes.zipWithIndex) {
         val hits = io.heads.indices.map(i => io.heads(i).fire && addresses(i)(bank).valid)
-        port.valid := hits.reduce(_ || _)
+        val write = Wire(chiselTypeOf(port))
+        write.valid := hits.reduce(_ || _)
         def merge(values: Seq[UInt]): UInt =
             if (lanes == 1) values.head
             else hits.zip(values).map { case (hit, value) => Mux(hit, value, 0.U) }.reduce(_ | _)
-        port.bits.address := merge(addresses.map(_(bank).bits))
+        write.bits.address := merge(addresses.map(_(bank).bits))
         // Routes scatter zero outside their line. The merged nibble mask
         // preserves untouched SRAM contents, including an odd e4 tail.
-        port.bits.data := merge(data.map(_(bank)))
-        port.bits.mask := merge(masks.map(_(bank)))
+        write.bits.data := merge(data.map(_(bank)))
+        write.bits.mask := merge(masks.map(_(bank)))
+        port.valid := (if (registerWrites) RegNext(write.valid, false.B) else write.valid)
+        port.bits := (if (registerWrites) RegEnable(write.bits, write.valid) else write.bits)
     }
 }
 
