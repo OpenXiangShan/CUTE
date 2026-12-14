@@ -80,9 +80,10 @@ private[cute] class MemoryHeadQueue[T <: Data](
     }
 
     tail.ready := pop
+    val promoteTail = tail.fire
     val writeHead = push && !holdHead && !tail.valid
-    when(tail.fire || writeHead) {
-      head := Mux(tail.valid, tail.bits, io.enq.bits)
+    when(promoteTail || writeHead) {
+      head := Mux(promoteTail, tail.bits, io.enq.bits)
     }
     headValid := holdHead || tail.valid || writeHead
     assert(!tail.valid || headValid)
