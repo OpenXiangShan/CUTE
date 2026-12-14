@@ -71,7 +71,7 @@ class ResponseChannelBridge(
     routed.bits.sourceId := io.in(channel).bits.ReseponseSourceID
     routed.bits.coherent := Mux(hasDataPayload.B, io.in(channel).bits.ReseponseConherent, false.B)
     if (EnableOmegaInputQueue) {
-      val queue = Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2, pipe = true, flow = true))
+      val queue = Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2, pipe = !FramedMemoryIssue, flow = !FramedMemoryIssue))
         .suggestName(s"${nameContext}_omega_input${channel}_queue")
       queue.io.enq <> routed
       io.in(channel).ready := routed.ready
@@ -142,12 +142,12 @@ class ResponseChannelBridge(
 
   val bankDataQueues = Option.when(hasDataPayload) {
     Seq.tabulate(bankCount) { bank =>
-      Module(new Queue(UInt(dataWidth.W), queueDepth, pipe = true))
+      Module(new Queue(UInt(dataWidth.W), queueDepth, pipe = !FramedMemoryIssue))
         .suggestName(s"${nameContext}_bank${bank}_resp_data_queue")
     }
   }
   val bankMetaQueues = Seq.tabulate(bankCount) { bank =>
-    Module(new Queue(UInt(metaWidth.W), queueDepth, pipe = true))
+    Module(new Queue(UInt(metaWidth.W), queueDepth, pipe = !FramedMemoryIssue))
       .suggestName(s"${nameContext}_bank${bank}_resp_meta_queue")
   }
 
