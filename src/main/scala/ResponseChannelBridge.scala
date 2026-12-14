@@ -27,6 +27,8 @@ class ResponseChannelBridge(
   private val nameContext = VerilogNameHelper.sanitize(contextName)
   private val bankIdxWidth = log2Ceil(bankCount max 2)
   private val metaWidth = if (hasDataPayload) sourceIdWidth + 1 else sourceIdWidth
+  private val fullWidthFramed = FramedMemoryIssue && inputChannelCount == 8 &&
+    respChannelCount == 8 && bankCount == 8
 
   override def desiredName: String =
     s"ResponseChannelBridge_${nameContext}_${inputChannelCount}in_${respChannelCount}resp_${bankCount}banks"
@@ -60,7 +62,8 @@ class ResponseChannelBridge(
     bankCount = bankCount,
     debugEnable = debugEnable,
     contextName = nameContext,
-    identityFriendlyInput = identityFriendlyInput
+    identityFriendlyInput = identityFriendlyInput,
+    narrowControl = fullWidthFramed
   )).suggestName(s"${nameContext}_omega_router")
   router.io.timeStamp := io.timeStamp
 
@@ -202,7 +205,7 @@ class ResponseChannelBridge(
             s"ResponseChannelBridge group $group bank $bank enqueue ready diverged"
           )
         }
-        (targetBank === bank.U) -> (dataReady && metaReady)
+        (fullWidthFramed.B || targetBank === bank.U) -> (dataReady && metaReady)
       }
     )
 
@@ -216,7 +219,7 @@ class ResponseChannelBridge(
     }
 
     for (bank <- groupBanks) {
-      val enqueue = groupedResp.valid && targetBank === bank.U
+      val enqueue = groupedResp.valid && (fullWidthFramed.B || targetBank === bank.U)
       bankDataQueues.foreach { queues =>
         queues(bank).io.enq.valid := enqueue
         queues(bank).io.enq.bits := groupedResp.bits.data

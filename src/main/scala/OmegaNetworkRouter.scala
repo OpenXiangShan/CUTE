@@ -228,7 +228,8 @@ class OmegaResponseRouter(
   val bankCount: Int = -1,
   val debugEnable: Boolean = false,
   val contextName: String = "Generic",
-  val identityFriendlyInput: Boolean = false
+  val identityFriendlyInput: Boolean = false,
+  val narrowControl: Boolean = false
 ) extends Module {
   private val outputCount = if (outCount == -1) n else outCount
   private val totalBanks = if (bankCount == -1) n else bankCount
@@ -261,6 +262,7 @@ class OmegaResponseRouter(
   // Other geometries retain the ordinary backpressured Omega fabric.
   private val useIdentityFriendlyInput = identityFriendlyInput &&
     n == 8 && outputCount == n && totalBanks == n
+  require(!narrowControl || (n == 8 && outputCount == n && totalBanks == n))
 
   val io = IO(new Bundle {
     val timeStamp = Input(UInt(64.W))
@@ -342,12 +344,67 @@ class OmegaResponseRouter(
   } else {
     OmegaTopology.survivorMask(physicalValid, physicalDest)
   }
-  io.blockedByOmega := VecInit(physicalValid).asUInt & ~idealSurvivors
+  if (!narrowControl) io.blockedByOmega := VecInit(physicalValid).asUInt & ~idealSurvivors
 
   if (n == 1) {
     io.out(0).valid := io.in(0).valid
     io.out(0).bits := io.in(0).bits
     io.in(0).ready := io.out(0).ready
+  } else if (narrowControl) {
+    val first = Seq.fill(n / 2)(Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth))))
+    val cut = Seq.tabulate(n) { lane =>
+      Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2, pipe = false, flow = false))
+        .suggestName(s"stage1_lane${lane}_queue")
+    }
+    for (i <- 0 until n) {
+      val internal = if (useIdentityFriendlyInput) OmegaTopology.perfectShuffle(i, n) else i
+      first(internal / 2).io.in(internal % 2) <> io.in(i)
+      first(internal / 2).io.sel(internal % 2) := OmegaTopology.routeBit(physicalDest(i), n, 0)
+      cut(OmegaTopology.perfectShuffle(i, n)).io.enq <> first(i / 2).io.out(i % 2)
+    }
+    // The registered SID supplies the remaining route bits. Only the final
+    // origin selects the payload across the last two switch levels.
+    val origins = Seq.fill(stageCount + 1)(Wire(Vec(n, UInt(n.W))))
+    val heads = cut.map(_.io.deq)
+    origins.head.foreach(_ := 0.U)
+    for (i <- 0 until n) {
+      origins(1)(i) := Mux(heads(i).valid, (BigInt(1) << i).U, 0.U)
+    }
+    val cutDest = heads.map(head => destinationLaneOf(head.bits.sourceId))
+    for (stage <- 1 until stageCount) {
+      val bottom = VecInit(cutDest.map(OmegaTopology.routeBit(_, n, stage))).asUInt
+      for (pair <- 0 until n by 2; port <- 0 until 2) {
+        val direction = if (port == 1) bottom else ~bottom
+        val preferred = origins(stage)(pair + port) & direction
+        val other = origins(stage)(pair + 1 - port) & direction
+        val output = pair + port
+        val next = if (stage == stageCount - 1) output else OmegaTopology.perfectShuffle(output, n)
+        origins(stage + 1)(next) := Mux(preferred.orR, preferred, other)
+      }
+    }
+    // Measure the actual first-stage conflicts at the external queue heads.
+    io.blockedByOmega := VecInit((0 until n).map { i =>
+      val lane = if (useIdentityFriendlyInput) OmegaTopology.perfectShuffle(i, n) else i
+      val switch = first(lane / 2)
+      val port = lane % 2
+      switch.io.in(port).valid && switch.io.in(1 - port).valid &&
+        switch.io.sel(port) === switch.io.sel(1 - port) && switch.io.sel(port) =/= port.U
+    }).asUInt
+    val accepted = io.out.zip(origins.last).map { case (out, origin) => Mux(out.ready, origin, 0.U) }.reduce(_ | _)
+    for (i <- 0 until n) heads(i).ready := accepted(i)
+    for ((out, origin) <- io.out.zip(origins.last)) {
+      val select = origin.asBools
+      out.valid := origin.orR
+      out.bits.sourceId := Mux1H(select, heads.map(_.bits.sourceId))
+      out.bits.coherent := Mux1H(select, heads.map(_.bits.coherent))
+      out.bits.data := Cat((0 until dataWidth by 64).reverse.map { low =>
+        val high = (low + 63) min (dataWidth - 1)
+        Mux1H(select, heads.map(_.bits.data(high, low)))
+      })
+      assert(PopCount(origin) <= 1.U)
+    }
+    assert(PopCount(io.in.map(_.fire)) === PopCount(cut.map(_.io.enq.fire)))
+    assert(PopCount(heads.map(_.fire)) === PopCount(io.out.map(_.fire)))
   } else {
     val fabric = Seq.fill(stageCount + 1)(Wire(Vec(n, Decoupled(new RoutedResponse(dataWidth, sourceIdWidth)))))
 
