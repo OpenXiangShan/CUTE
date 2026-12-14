@@ -18,6 +18,32 @@ import xscache.coupledL2.prefetch.{MatrixPrefetchStream, MatrixPrefetchTagCodec}
 // Split each tensor into register-sized transfers and fill the register banks.
 
 object AccLoadPerfectBatchSelector {
+    val beatLut = Seq(
+              Seq(0, 1, 2, 3, 5, 6, 7, 0),
+              Seq(1, 2, 3, 4, 4, 5, 6, 7),
+              Seq(2, 7, 4, 1, 7, 4, 1, 6),
+              Seq(3, 0, 5, 2, 6, 3, 0, 5),
+              Seq(4, 5, 6, 7, 1, 2, 3, 4),
+              Seq(5, 6, 7, 0, 0, 1, 2, 3),
+              Seq(6, 3, 0, 5, 3, 0, 5, 2),
+              Seq(7, 4, 1, 6, 2, 7, 4, 1))
+
+    // Later row groups advance by eight strides, preserving address[8:6].
+    // Check every phase of each aligned base/stride class at elaboration.
+    val compatibleTemplates: Seq[Boolean] = for (stride <- 0 until 8; base <- 0 until 8) yield {
+        beatLut.forall { beats =>
+            val inputs = beats.indices.map(bank => (base + bank * stride + beats(bank)) & 7)
+            var positions = inputs
+            inputs.distinct.size == 8 && (0 until 3).forall { stage =>
+                val outputs = positions.indices.map { bank =>
+                    (positions(bank) & 6) | ((bank >> (2 - stage)) & 1)
+                }
+                positions = outputs.map(OmegaTopology.perfectShuffle(_, 8))
+                outputs.distinct.size == 8
+            }
+        }
+    }
+
     def select(
       valid: Seq[Bool],
       address: Seq[UInt],
@@ -256,7 +282,8 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     io.ConfigInfo.LoadMicroTaskReady := memoryload_state === s_load_idle
     io.ConfigInfo.StoreMicroTaskReady := memorystore_state === s_store_idle
 
-    when(io.ConfigInfo.LoadMicroTaskValid && io.ConfigInfo.LoadMicroTaskReady) {
+    private val acceptLoad = ConfigInfo.LoadMicroTaskValid && ConfigInfo.LoadMicroTaskReady
+    when(acceptLoad) {
         CLoadTaskStartCycle := io.DebugInfo.DebugTimeStampe
         CurrentLoadMatrixRegId := io.ConfigInfo.MatrixRegId
         when(io.ConfigInfo.LoadTaskInfo.Is_FullLoad &&
@@ -335,6 +362,20 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     val CLoadPerfectBatches = RegInit(0.U((log2Ceil(Tensor_MN * Tensor_MN).max(1)).W))
     val CLoadPerfectRequests = RegInit(0.U((log2Ceil(Tensor_MN * Tensor_MN * 2).max(1)).W))
     val CLoadFireVec = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
+    private val delayedLoadFire = Option.when(FramedMemoryIssue) {
+        val fire = RegInit(0.U(AccMatrixRegNBanks.W))
+        fire := CLoadFireVec.asUInt
+        fire
+    }
+    for (fire <- delayedLoadFire) {
+        when(fire.orR) {
+            CLoadTotalFired := CLoadTotalFired + PopCount(fire)
+        }
+        when(fire.andR) {
+            CLoadPerfectBatches := CLoadPerfectBatches + 1.U
+            CLoadPerfectRequests := CLoadPerfectRequests + AccMatrixRegNBanks.U
+        }
+    }
     val CLoadPerfectBatch = WireInit(false.B)
     val CLoadRetainedValid = RegInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
     val CLoadSeedPointer = RegInit(0.U(log2Ceil(AccMatrixRegNBanks max 2).W))
@@ -365,31 +406,56 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))
 
     private val fillQueueMetaWidth = AccLoadSourceIdAddrWidth + 1
-    val fillDataQueues = Seq.tabulate(AccMatrixRegNBanks) { bank =>
-        Module(new Queue(UInt(outsideDataWidth.W), AccLoader0FillQueueDepth, pipe = true))
-            .suggestName(s"accLoader0_bank${bank}_fill_data_queue")
+    private def fillQueue(width: Int, name: String): QueueIO[UInt] = {
+        if (FramedMemoryIssue && AccLoader0FillQueueDepth == 2) {
+            Module(new MemoryHeadQueue(UInt(width.W))).suggestName(name).io
+        } else {
+            Module(new Queue(UInt(width.W), AccLoader0FillQueueDepth, pipe = !FramedMemoryIssue))
+                .suggestName(name).io
+        }
     }
-    val fillMetaQueues = Seq.tabulate(AccMatrixRegNBanks) { bank =>
-        Module(new Queue(UInt(fillQueueMetaWidth.W), AccLoader0FillQueueDepth, pipe = true))
-            .suggestName(s"accLoader0_bank${bank}_fill_meta_queue")
-    }
+    val fillDataQueues = Seq.tabulate(AccMatrixRegNBanks)(bank =>
+        fillQueue(outsideDataWidth, s"accLoader0_bank${bank}_fill_data_queue"))
+    val fillMetaQueues = Seq.tabulate(AccMatrixRegNBanks)(bank =>
+        fillQueue(fillQueueMetaWidth, s"accLoader0_bank${bank}_fill_meta_queue"))
+    private val fillEnabled = Option.when(FramedMemoryIssue)(
+        RegInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B))))
     // init fill queue input ports
     for (i <- 0 until AccMatrixRegNBanks) {
-        fillDataQueues(i).io.enq.valid := false.B
-        fillDataQueues(i).io.enq.bits := 0.U
-        fillDataQueues(i).io.deq.ready := false.B
-        fillMetaQueues(i).io.enq.valid := false.B
-        fillMetaQueues(i).io.enq.bits := 0.U
-        fillMetaQueues(i).io.deq.ready := false.B
+        fillDataQueues(i).enq.valid := false.B
+        val incoming = io.LoadLocalMMUIO.Response(i).bits
+        val incomingId = decodeAccLoadSourceId(incoming.ReseponseSourceID)
+        fillDataQueues(i).enq.bits := (if (FramedMemoryIssue) incoming.ReseponseData else 0.U)
+        fillDataQueues(i).deq.ready := false.B
+        fillMetaQueues(i).enq.valid := false.B
+        fillMetaQueues(i).enq.bits := (if (FramedMemoryIssue)
+            Cat(incomingId.MatrixRegisTail, incomingId.MatrixRegAddr) else 0.U)
+        fillMetaQueues(i).deq.ready := false.B
+        if (FramedMemoryIssue) {
+            val response = io.LoadLocalMMUIO.Response(i)
+            val enabled = fillEnabled.get(i)
+            response.ready := enabled && fillDataQueues(i).enq.ready && fillMetaQueues(i).enq.ready
+            fillDataQueues(i).enq.valid := enabled && response.valid
+            fillMetaQueues(i).enq.valid := enabled && response.valid
+            assert(response.fire === fillDataQueues(i).enq.fire)
+            when(response.fire) {
+                assert(memoryload_state === s_load_working && Is_FullLoad,
+                    "CML response requires an active full-load task")
+                assert(incomingId.MatrixRegBankId === i.U,
+                    "CML response bank differs from its fill queue")
+            }
+        }
 
         assert(
-            fillDataQueues(i).io.enq.ready === fillMetaQueues(i).io.enq.ready,
-            s"accMemory bank $i fill enqueue queues diverged"
+            fillDataQueues(i).enq.ready === fillMetaQueues(i).enq.ready,
+            s"CML bank $i fill enqueue queues diverged"
         )
         assert(
-            fillDataQueues(i).io.deq.valid === fillMetaQueues(i).io.deq.valid,
-            s"accMemory bank $i fill dequeue queues diverged"
+            fillDataQueues(i).deq.valid === fillMetaQueues(i).deq.valid,
+            s"CML bank $i fill dequeue queues diverged"
         )
+        assert(fillDataQueues(i).enq.fire === fillMetaQueues(i).enq.fire)
+        assert(fillDataQueues(i).deq.fire === fillMetaQueues(i).deq.fire)
     }
 
     val MAX_Fill_Times = outsideDataWidthByte/AccMatrixRegEntryByteSize
@@ -403,7 +469,218 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     io.LoadLocalMMUIO.Request.foreach(_.valid := false.B)
     io.StoreLocalMMUIO.Request.foreach(_.valid := false.B)
 
+    private class CLoadBatch extends Bundle {
+        val valid = UInt(AccMatrixRegNBanks.W)
+        val address = Vec(AccMatrixRegNBanks, UInt(MMUAddrWidth.W))
+        val id = Vec(AccMatrixRegNBanks, UInt((AccLoadSourceIdTailOffset + 1).W))
+    }
+
+    private val cLoadPlan = Option.when(FramedMemoryIssue) {
+        require(AccMatrixRegNBanks == 8 && L2NBanks == 8 && outsideDataWidthByte == 64)
+        require(AccLoader0BridgeResponseChannelCount == AccMatrixRegNBanks)
+        Module(new MemoryHeadQueue(new CLoadBatch))
+    }
+    private val planFires = Option.when(FramedMemoryIssue)(Wire(Vec(AccMatrixRegNBanks, Bool())))
+    private val cLoadDescriptorValid = Option.when(FramedMemoryIssue)(RegInit(false.B))
+
+    for (plan <- cLoadPlan) {
+        val seedOffsets = Reg(Vec(8, UInt(MMUAddrWidth.W)))
+        val rowStep = Reg(UInt(MMUAddrWidth.W))
+        val beatAddresses = Seq.fill(8)(new SplitBeatAddress(MMUAddrWidth))
+        val fallbackGroupDelta = Reg(UInt(MMUAddrWidth.W))
+        val templateGroupDelta = Reg(Vec(8, UInt(MMUAddrWidth.W)))
+        val templateDelta = Reg(Vec(8, UInt(MMUAddrWidth.W)))
+        def templateOffset(phase: Int, bank: Int): UInt = {
+            val beats = AccLoadPerfectBatchSelector.beatLut
+            val next = (phase + 1) % beats.size
+            val delta = BigInt((beats(next)(bank) - beats(phase)(bank)) * outsideDataWidthByte)
+            (delta & ((BigInt(1) << MMUAddrWidth) - 1)).U(MMUAddrWidth.W)
+        }
+        when(acceptLoad) {
+            val stride = ConfigInfo.ApplicationTensor_C.ApplicationTensor_C_Stride_M
+            rowStep := stride << 3
+            for (bank <- 0 until 8) {
+                seedOffsets(bank) := (bank match {
+                    case 0 => 0.U
+                    case 1 => stride
+                    case 2 => stride << 1
+                    case 3 => MemoryAddressAdd(stride, stride << 1)
+                    case 4 => stride << 2
+                    case 5 => MemoryAddressAdd(stride, stride << 2)
+                    case 6 => MemoryAddressAdd(stride << 1, stride << 2)
+                    case 7 => MemoryAddressAdd.subtract((stride << 3)(MMUAddrWidth - 1, 0), stride)
+                })
+            }
+        }
+        val init = RegNext(acceptLoad, false.B)
+        val producing = RegInit(false.B)
+        val seedNextRow = RegNext(init, false.B)
+        when(seedNextRow) {
+            producing := Is_FullLoad && N_Beat_Count =/= 0.U
+            fallbackGroupDelta := MemoryAddressAdd.subtract(rowStep,
+                (N_Beat_Count - 1.U) << log2Ceil(outsideDataWidthByte))
+            for (bank <- 0 until 8) {
+                templateGroupDelta(bank) := MemoryAddressAdd(rowStep, templateOffset(7, bank))
+            }
+        }
+        when(memoryload_state === s_load_end) { producing := false.B }
+
+        val phase = RegInit(0.U(3.W))
+        val phaseBeat = Reg(Vec(8, UInt(3.W)))
+        val useTemplate = Reg(Bool())
+        val beforeLastBeat = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+        val singleBeat = Reg(Bool())
+        val searchMask = RegInit("hff".U(8.W))
+        val served = RegInit(0.U(8.W))
+        val pending = plan.io.deq.bits.valid & ~served
+        val fires = CLoadFireVec.asUInt
+
+        planFires.get := VecInit((0 until 8).map(lane => plan.io.deq.valid && pending(lane)))
+        plan.io.deq.ready := (pending & ~fires) === 0.U
+        when(plan.io.deq.valid) {
+            served := Mux(plan.io.deq.fire, 0.U, served | fires)
+            assert((fires & ~pending) === 0.U, "CLoad fired a consumed batch lane")
+        }
+        val baseBank = IdealL2Banking.bankOf(LoadTensorBlockBaseAddr, 8)
+        val strideBank = IdealL2Banking.bankOf(ApplicationTensor_C_Stride_M, 8)
+        val aligned = !LoadTensorBlockBaseAddr(5, 0).orR && !ApplicationTensor_C_Stride_M(5, 0).orR
+        val alignedTemplate = aligned && N_Beat_Count === 8.U &&
+            VecInit(AccLoadPerfectBatchSelector.compatibleTemplates.map(_.B))(Cat(strideBank, baseBank))
+        when(init) {
+            assert(plan.io.count === 0.U && served === 0.U && !cLoadDescriptorValid.get)
+            useTemplate := alignedTemplate
+            phase := 0.U
+            beforeLastBeat := N_Beat_Count - 2.U
+            singleBeat := N_Beat_Count === 1.U
+            searchMask := "hff".U
+            phaseBeat := VecInit(AccLoadPerfectBatchSelector.beatLut.head.map(_.U(3.W)))
+            for (bank <- 0 until 8) templateDelta(bank) := templateOffset(0, bank)
+        }
+
+        val eligible = RegInit(VecInit(Seq.fill(8)(false.B)))
+        val preferred = eligible.asUInt & searchMask
+        val fallback = Mux(preferred.orR, PriorityEncoderOH(preferred), PriorityEncoderOH(eligible.asUInt))
+        val mask = Mux(useTemplate, eligible.asUInt, fallback)
+        val descriptorValid = cLoadDescriptorValid.get
+        val descriptorReady = !descriptorValid || plan.io.enq.ready
+        val produce = producing && eligible.asUInt.orR && descriptorReady
+        val descriptorMask = RegEnable(mask, produce)
+        plan.io.enq.valid := descriptorValid
+        plan.io.enq.bits.valid := descriptorMask
+        when(descriptorReady) { descriptorValid := produce }
+        when(produce) {
+            assert(mask.orR)
+            assert(useTemplate || PopCount(mask) === 1.U)
+            when(useTemplate) {
+                val next = phase + 1.U
+                phase := next
+                for (bank <- 0 until 8) {
+                    phaseBeat(bank) := VecInit(AccLoadPerfectBatchSelector.beatLut.map(_(bank).U(3.W)))(next)
+                    templateDelta(bank) := VecInit((0 until 7).map(templateOffset(_, bank)) :+
+                        templateGroupDelta(bank))(next)
+                }
+            }.otherwise {
+                searchMask := VecInit((0 until 8).map(bank =>
+                    if (bank == 0) false.B else fallback(bank - 1, 0).orR)).asUInt
+            }
+        }
+
+        for (bank <- 0 until 8) {
+            val beat = Mux(useTemplate, phaseBeat(bank), CurrentLoaded_BlockTensor_N_Iter(bank))
+            val group = CurrentLoaded_BlockTensor_M_Iter(bank)
+            val capture = produce && mask(bank)
+            val fallbackLast = Reg(Bool())
+            val last = Mux(useTemplate, phase.andR, fallbackLast)
+            val tail = HasTail && Mux(useTemplate, phaseBeat(bank).andR, fallbackLast)
+            val chunk = beat << log2Ceil(MAX_Fill_Times)
+            val blockCols = (Tensor_MN / Matrix_MN).U
+            val offset = Mux(IsLoadTranspose, chunk * blockCols + group, group * blockCols + chunk)
+            val beatOffset = (beat << log2Ceil(outsideDataWidthByte)).pad(MMUAddrWidth)
+            val address = beatAddresses(bank).address
+            val capturedAddress = RegEnable(address, capture)
+            val capturedId = RegEnable(encodeAccLoadSourceId(bank.U(3.W), offset.pad(AccLoadSourceIdAddrWidth), tail), capture)
+            plan.io.enq.bits.address(bank) := capturedAddress
+            plan.io.enq.bits.id(bank) := capturedId
+
+            when(init) {
+                val firstRowBase = MemoryAddressAdd(LoadTensorBlockBaseAddr, seedOffsets(bank))
+                val firstBeat = Mux(alignedTemplate, AccLoadPerfectBatchSelector.beatLut.head(bank).U, 0.U)
+                beatAddresses(bank).initialize(firstRowBase, firstBeat << log2Ceil(outsideDataWidthByte))
+                eligible(bank) := bank.U < LoadMatrixRegTensor_M && N_Beat_Count =/= 0.U
+                fallbackLast := N_Beat_Count === 1.U
+            }
+            when(capture) {
+                val row = Cat(group, bank.U(3.W))
+                val expectedAddress = LoadTensorBlockBaseAddr + row * ApplicationTensor_C_Stride_M + beatOffset
+                assert(address === expectedAddress(MMUAddrWidth - 1, 0))
+                assert(tail === (HasTail && beat === N_Beat_Count - 1.U))
+                beatAddresses(bank).advance(Mux(useTemplate, templateDelta(bank),
+                    Mux(last, fallbackGroupDelta, outsideDataWidthByte.U)))
+                when(last) {
+                    CurrentLoaded_BlockTensor_M_Iter(bank) := group + 1.U
+                    CurrentLoaded_BlockTensor_N_Iter(bank) := 0.U
+                    eligible(bank) := row +& 8.U < LoadMatrixRegTensor_M
+                    fallbackLast := singleBeat
+                }.elsewhen(!useTemplate) {
+                    CurrentLoaded_BlockTensor_N_Iter(bank) := beat + 1.U
+                    fallbackLast := beat === beforeLastBeat
+                }
+            }
+            when(producing) {
+                val row = Cat(group, bank.U(3.W))
+                assert(eligible(bank) === (row < LoadMatrixRegTensor_M &&
+                    CurrentLoaded_BlockTensor_N_Iter(bank) < N_Beat_Count))
+            }
+        }
+
+        val descriptorStalled = descriptorValid && !plan.io.enq.ready
+        val heldDescriptor = RegEnable(plan.io.enq.bits, descriptorStalled)
+        when(RegNext(descriptorStalled, false.B)) {
+            assert(descriptorValid && descriptorMask === heldDescriptor.valid)
+            for (bank <- 0 until 8) {
+                when(descriptorMask(bank)) {
+                    assert(plan.io.enq.bits.address(bank) === heldDescriptor.address(bank))
+                    assert(plan.io.enq.bits.id(bank) === heldDescriptor.id(bank))
+                }
+            }
+        }
+
+        val banks = plan.io.deq.bits.address.map(IdealL2Banking.bankOf(_, 8))
+        val destinations = (0 until 8).map(_.U(3.W))
+        val conflicts = OmegaTopology.routeConflicts(banks, destinations, 8)
+        for (i <- 0 until 8; j <- 0 until i) {
+            when(plan.io.deq.valid && pending(i) && pending(j)) {
+                assert(!conflicts(i)(j), "CLoad planned conflicting Omega routes")
+            }
+        }
+    }
+
+    private def connectCLoadReadFields(bits: MMURequestIO): Unit = {
+        bits.RequestConherent := IsLoadConherent
+        bits.RequestType_isWrite := false.B
+        bits.UseAllocatedSourceID := false.B
+        bits.MatrixPrefetchTag.foreach { tag =>
+          tag := MatrixPrefetchTagCodec.encode(
+            true.B,
+            PrefetchStream.get,
+            PrefetchTaskId.get
+          )
+        }
+        bits.RequestMask := Fill(MMUMaskWidth, 1.U(1.W))
+    }
+
+    for (plan <- cLoadPlan; bank <- 0 until AccMatrixRegNBanks) {
+        val request = io.LoadLocalMMUIO.Request(bank)
+        request.valid := planFires.get(bank)
+        request.bits.RequestAddr := plan.io.deq.bits.address(bank)
+        request.bits.RequestSourceID := plan.io.deq.bits.id(bank)
+        connectCLoadReadFields(request.bits)
+        CLoadFireVec(bank) := request.fire
+        when(request.valid) { assert(memoryload_state === s_load_working && Is_FullLoad) }
+    }
+
     when(memoryload_state === s_load_init){
+        fillEnabled.foreach(_.foreach(_ := Is_FullLoad))
         memoryload_state := s_load_working
         TotalLoadSize := 0.U
         TotalRequestSize.foreach(_ := 0.U)
@@ -462,204 +739,200 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
         {
             val tailTaskMask = UIntToOH(TailByteMask, outsideDataWidthByte + 1).asUInt - 1.U(outsideDataWidthByte.W)
             val fullTaskMask = Fill(outsideDataWidthByte, true.B)
-            val candidateValid = Wire(Vec(AccMatrixRegNBanks, Bool()))
-            val candidateAddress = Wire(Vec(AccMatrixRegNBanks, UInt(MMUAddrWidth.W)))
-            val candidateDestination = Wire(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccMatrixRegNBanks max 2).W)))
-            val candidateIndex = Wire(Vec(AccMatrixRegNBanks, UInt(CScoreboardIndexWidth.W)))
-            val candidateBeat = Wire(Vec(AccMatrixRegNBanks, UInt(MatrixRegMaxTensorDimBitSize.W)))
-            val candidateGroup = Wire(Vec(AccMatrixRegNBanks, UInt(MatrixRegMaxTensorDimBitSize.W)))
-            val usePerfectBatchOrder = (AccMatrixRegNBanks == 8).B && N_Beat_Count === 8.U && LoadMatrixRegTensor_M % AccMatrixRegNBanks.U === 0.U
-            // Eight legal Omega templates form an 8-cycle.  For the zames
-            // stride, each lane visits every beat exactly once while every
-            // cycle is a legal permutation.  The bitmap still guards replay
-            // and makes the mechanism safe when ready is asymmetric.
-            val beatLut = Seq(
-              Seq(0, 1, 2, 3, 5, 6, 7, 0),
-              Seq(1, 2, 3, 4, 4, 5, 6, 7),
-              Seq(2, 7, 4, 1, 7, 4, 1, 6),
-              Seq(3, 0, 5, 2, 6, 3, 0, 5),
-              Seq(4, 5, 6, 7, 1, 2, 3, 4),
-              Seq(5, 6, 7, 0, 0, 1, 2, 3),
-              Seq(6, 3, 0, 5, 3, 0, 5, 2),
-              Seq(7, 4, 1, 6, 2, 7, 4, 1))
-            for (bank <- 0 until AccMatrixRegNBanks) {
-                val cycle = CLoadWindowBase(bank)(2, 0)
-                val beat = VecInit(beatLut.map(row => row(bank % 8).U(3.W)))(cycle)
-                val group = CLoadWindowBase(bank) >> 3
-                val generatedIndex = (group << 3) + beat
-                candidateIndex(bank) := Mux(CLoadRetainedValid(bank), CLoadRetainedIndex(bank), generatedIndex)
-                val idx = candidateIndex(bank)
-                val perfectBeat = idx(2, 0)
-                val perfectGroup = idx >> 3
-                val fallbackBeat = CurrentLoaded_BlockTensor_N_Iter(bank)
-                val fallbackGroup = CurrentLoaded_BlockTensor_M_Iter(bank)
-                candidateBeat(bank) := Mux(usePerfectBatchOrder, perfectBeat, fallbackBeat)
-                candidateGroup(bank) := Mux(usePerfectBatchOrder, perfectGroup, fallbackGroup)
-                val row = candidateGroup(bank) * AccMatrixRegNBanks.U + bank.U
-                val perfectValid = (idx < (LoadMatrixRegTensor_M * N_Beat_Count / AccMatrixRegNBanks.U)) &&
-                  !CLoadIssued(bank)(idx)
-                val fallbackValid = LoadMatrixRegTensor_N =/= 0.U && row < LoadMatrixRegTensor_M && fallbackBeat < N_Beat_Count
-                candidateValid(bank) := Mux(usePerfectBatchOrder, perfectValid, fallbackValid)
-                candidateAddress(bank) := LoadTensorBlockBaseAddr +
-                  row * ApplicationTensor_C_Stride_M +
-                  (candidateBeat(bank) << log2Ceil(outsideDataWidthByte))
-                candidateDestination(bank) := bank.U
-                when(usePerfectBatchOrder && CLoadRetainedValid(bank)) {
-                    assert(candidateValid(bank), s"accMemory retained lane $bank lost its legal candidate")
+            if (!FramedMemoryIssue) {
+                val candidateValid = Wire(Vec(AccMatrixRegNBanks, Bool()))
+                val candidateAddress = Wire(Vec(AccMatrixRegNBanks, UInt(MMUAddrWidth.W)))
+                val candidateDestination = Wire(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccMatrixRegNBanks max 2).W)))
+                val candidateIndex = Wire(Vec(AccMatrixRegNBanks, UInt(CScoreboardIndexWidth.W)))
+                val candidateBeat = Wire(Vec(AccMatrixRegNBanks, UInt(MatrixRegMaxTensorDimBitSize.W)))
+                val candidateGroup = Wire(Vec(AccMatrixRegNBanks, UInt(MatrixRegMaxTensorDimBitSize.W)))
+                val usePerfectBatchOrder = (AccMatrixRegNBanks == 8).B && N_Beat_Count === 8.U && LoadMatrixRegTensor_M % AccMatrixRegNBanks.U === 0.U
+                // Eight legal Omega templates form an 8-cycle.  For the zames
+                // stride, each lane visits every beat exactly once while every
+                // cycle is a legal permutation.  The bitmap still guards replay
+                // and makes the mechanism safe when ready is asymmetric.
+                for (bank <- 0 until AccMatrixRegNBanks) {
+                    val cycle = CLoadWindowBase(bank)(2, 0)
+                    val beat = VecInit(AccLoadPerfectBatchSelector.beatLut.map(row => row(bank % 8).U(3.W)))(cycle)
+                    val group = CLoadWindowBase(bank) >> 3
+                    val generatedIndex = (group << 3) + beat
+                    candidateIndex(bank) := Mux(CLoadRetainedValid(bank), CLoadRetainedIndex(bank), generatedIndex)
+                    val idx = candidateIndex(bank)
+                    val perfectBeat = idx(2, 0)
+                    val perfectGroup = idx >> 3
+                    val fallbackBeat = CurrentLoaded_BlockTensor_N_Iter(bank)
+                    val fallbackGroup = CurrentLoaded_BlockTensor_M_Iter(bank)
+                    candidateBeat(bank) := Mux(usePerfectBatchOrder, perfectBeat, fallbackBeat)
+                    candidateGroup(bank) := Mux(usePerfectBatchOrder, perfectGroup, fallbackGroup)
+                    val row = candidateGroup(bank) * AccMatrixRegNBanks.U + bank.U
+                    val perfectValid = (idx < (LoadMatrixRegTensor_M * N_Beat_Count / AccMatrixRegNBanks.U)) &&
+                      !CLoadIssued(bank)(idx)
+                    val fallbackValid = LoadMatrixRegTensor_N =/= 0.U && row < LoadMatrixRegTensor_M && fallbackBeat < N_Beat_Count
+                    candidateValid(bank) := Mux(usePerfectBatchOrder, perfectValid, fallbackValid)
+                    candidateAddress(bank) := LoadTensorBlockBaseAddr +
+                      row * ApplicationTensor_C_Stride_M +
+                      (candidateBeat(bank) << log2Ceil(outsideDataWidthByte))
+                    candidateDestination(bank) := bank.U
+                    when(usePerfectBatchOrder && CLoadRetainedValid(bank)) {
+                        assert(candidateValid(bank), s"accMemory retained lane $bank lost its legal candidate")
+                    }
                 }
-            }
-            val selectedMask = AccLoadPerfectBatchSelector.select(
-              candidateValid,
-              candidateAddress,
-              candidateDestination,
-              CLoadRetainedValid,
-              CLoadSeedPointer,
-              L2NBanks)
-            for (bank <- 0 until AccMatrixRegNBanks) {
-                val ReadRequest = io.LoadLocalMMUIO.Request(bank)
-                val TotalRequestSizeBank = TotalRequestSize(bank)
-                ReadRequest.bits.RequestAddr := candidateAddress(bank)
+                val selectedMask = AccLoadPerfectBatchSelector.select(
+                  candidateValid,
+                  candidateAddress,
+                  candidateDestination,
+                  CLoadRetainedValid,
+                  CLoadSeedPointer,
+                  L2NBanks)
+                for (bank <- 0 until AccMatrixRegNBanks) {
+                    val ReadRequest = io.LoadLocalMMUIO.Request(bank)
+                    val TotalRequestSizeBank = TotalRequestSize(bank)
+                    ReadRequest.bits.RequestAddr := candidateAddress(bank)
 
-                val csourceId = Wire(new AccLoadSourceId)
-                csourceId.MatrixRegBankId := bank.U
-                val chunk = candidateBeat(bank) << log2Ceil(MAX_Fill_Times)
-                csourceId.MatrixRegAddr := Mux(IsLoadTranspose,
-                    chunk * (Tensor_MN / Matrix_MN).U + candidateGroup(bank),
-                    candidateGroup(bank) * (Tensor_MN / Matrix_MN).U + chunk)
-                csourceId.MatrixRegisTail := HasTail && (candidateBeat(bank) === (N_Beat_Count - 1.U))
+                    val csourceId = Wire(new AccLoadSourceId)
+                    csourceId.MatrixRegBankId := bank.U
+                    val chunk = candidateBeat(bank) << log2Ceil(MAX_Fill_Times)
+                    csourceId.MatrixRegAddr := Mux(IsLoadTranspose,
+                        chunk * (Tensor_MN / Matrix_MN).U + candidateGroup(bank),
+                        candidateGroup(bank) * (Tensor_MN / Matrix_MN).U + chunk)
+                    csourceId.MatrixRegisTail := HasTail && (candidateBeat(bank) === (N_Beat_Count - 1.U))
 
-                ReadRequest.valid := candidateValid(bank) && selectedMask(bank)
-                ReadRequest.bits.RequestConherent := IsLoadConherent
-                ReadRequest.bits.RequestSourceID := encodeAccLoadSourceId(csourceId.MatrixRegBankId, csourceId.MatrixRegAddr, csourceId.MatrixRegisTail)
-                ReadRequest.bits.RequestType_isWrite := false.B
-                ReadRequest.bits.UseAllocatedSourceID := false.B
-                ReadRequest.bits.MatrixPrefetchTag.foreach { tag =>
-                  tag := MatrixPrefetchTagCodec.encode(
-                    true.B,
-                    PrefetchStream.get,
-                    PrefetchTaskId.get
-                  )
-                }
-                ReadRequest.bits.RequestMask := Fill(MMUMaskWidth, 1.U(1.W))
-                CLoadFireVec(bank) := ReadRequest.fire
+                    ReadRequest.valid := candidateValid(bank) && selectedMask(bank)
+                    ReadRequest.bits.RequestConherent := IsLoadConherent
+                    ReadRequest.bits.RequestSourceID := encodeAccLoadSourceId(csourceId.MatrixRegBankId, csourceId.MatrixRegAddr, csourceId.MatrixRegisTail)
+                    ReadRequest.bits.RequestType_isWrite := false.B
+                    ReadRequest.bits.UseAllocatedSourceID := false.B
+                    ReadRequest.bits.MatrixPrefetchTag.foreach { tag =>
+                      tag := MatrixPrefetchTagCodec.encode(
+                        true.B,
+                        PrefetchStream.get,
+                        PrefetchTaskId.get
+                      )
+                    }
+                    ReadRequest.bits.RequestMask := Fill(MMUMaskWidth, 1.U(1.W))
+                    CLoadFireVec(bank) := ReadRequest.fire
 
-                when(ReadRequest.fire) {
-                    CLoadRetainedValid(bank) := false.B
-                    when(usePerfectBatchOrder) {
-                        CLoadIssued(bank)(candidateIndex(bank)) := true.B
-                        CLoadWindowBase(bank) := CLoadWindowBase(bank) + 1.U
-                    }.otherwise {
-                        when(CurrentLoaded_BlockTensor_N_Iter(bank) === (N_Beat_Count - 1.U)) {
-                            CurrentLoaded_BlockTensor_N_Iter(bank) := 0.U
-                            CurrentLoaded_BlockTensor_M_Iter(bank) := CurrentLoaded_BlockTensor_M_Iter(bank) + 1.U
+                    when(ReadRequest.fire) {
+                        CLoadRetainedValid(bank) := false.B
+                        when(usePerfectBatchOrder) {
+                            CLoadIssued(bank)(candidateIndex(bank)) := true.B
+                            CLoadWindowBase(bank) := CLoadWindowBase(bank) + 1.U
                         }.otherwise {
-                            CurrentLoaded_BlockTensor_N_Iter(bank) := CurrentLoaded_BlockTensor_N_Iter(bank) + 1.U
+                            when(CurrentLoaded_BlockTensor_N_Iter(bank) === (N_Beat_Count - 1.U)) {
+                                CurrentLoaded_BlockTensor_N_Iter(bank) := 0.U
+                                CurrentLoaded_BlockTensor_M_Iter(bank) := CurrentLoaded_BlockTensor_M_Iter(bank) + 1.U
+                            }.otherwise {
+                                CurrentLoaded_BlockTensor_N_Iter(bank) := CurrentLoaded_BlockTensor_N_Iter(bank) + 1.U
+                            }
+                        }
+                    }.elsewhen(ReadRequest.valid && !ReadRequest.ready) {
+                        CLoadRetainedValid(bank) := true.B
+                        when(usePerfectBatchOrder) {
+                            CLoadRetainedIndex(bank) := candidateIndex(bank)
                         }
                     }
-                }.elsewhen(ReadRequest.valid && !ReadRequest.ready) {
-                    CLoadRetainedValid(bank) := true.B
-                    when(usePerfectBatchOrder) {
-                        CLoadRetainedIndex(bank) := candidateIndex(bank)
+
+                    when(ReadRequest.fire){
+                        assert(decodeAccLoadSourceId(ReadRequest.bits.RequestSourceID).MatrixRegBankId === bank.U,
+                            s"accMemory channel $bank fired a request owned by another C register bank")
+                        val cycle = io.DebugInfo.DebugTimeStampe
+
+
+                        // Data is 256-bit aligned; partial Tensor_M and Tensor_K boundaries require separate handling.
+                        when(TotalRequestSizeBank === MaxRequestIter){
+                            //assert!
+                            //error!
+                        }.otherwise{
+                            TotalRequestSizeBank := TotalRequestSizeBank + 1.U
+                        }
+                    }
+
+                    val requestStalled = ReadRequest.valid && !ReadRequest.ready
+                    when(RegNext(requestStalled, false.B)) {
+                        assert(ReadRequest.valid,
+                            s"accMemory channel $bank dropped a stalled request")
+                        assert(ReadRequest.bits === RegEnable(ReadRequest.bits, requestStalled),
+                            s"accMemory channel $bank changed a stalled request payload")
+                    }
+
+
+                    // The response router guarantees that channel bank's response targets the same register bank,
+                    // so it can be enqueued directly into fillQueues(bank).
+                    val resp = io.LoadLocalMMUIO.Response(bank)
+                    val respSourceID = decodeAccLoadSourceId(resp.bits.ReseponseSourceID)
+                    val MatrixRegBankId = respSourceID.MatrixRegBankId
+                    val MatrixRegAddr = respSourceID.MatrixRegAddr
+                    val ResponseData = resp.bits.ReseponseData
+
+                    val fillDataQ = fillDataQueues(bank)
+                    val fillMetaQ = fillMetaQueues(bank)
+                    resp.ready := fillDataQ.enq.ready && fillMetaQ.enq.ready
+                    fillDataQ.enq.valid := resp.valid
+                    fillDataQ.enq.bits := ResponseData
+                    fillMetaQ.enq.valid := resp.valid
+                    fillMetaQ.enq.bits := Cat(respSourceID.MatrixRegisTail, MatrixRegAddr)
+
+                    when(resp.fire){
+                        assert(MatrixRegBankId === bank.U,
+                            cf"AccMemoryLegacy: response bankId mismatch on channel $bank, expected $bank but got $MatrixRegBankId. Router may be missing.")
+
                     }
                 }
 
-                when(ReadRequest.fire){
-                    assert(decodeAccLoadSourceId(ReadRequest.bits.RequestSourceID).MatrixRegBankId === bank.U,
-                        s"accMemory channel $bank fired a request owned by another C register bank")
-                    val cycle = io.DebugInfo.DebugTimeStampe
+                val firedBanks = CLoadFireVec.zipWithIndex.map { case (fired, bank) =>
+                    Mux(fired, IdealL2Banking.bankOf(io.LoadLocalMMUIO.Request(bank).bits.RequestAddr, L2NBanks), 0.U)
+                }
+                val firedValid = CLoadFireVec
+                val distinctBanks = (0 until AccMatrixRegNBanks).flatMap { i =>
+                    ((i + 1) until AccMatrixRegNBanks).map { j =>
+                        !firedValid(i) || !firedValid(j) || firedBanks(i) =/= firedBanks(j)
+                    }
+                }.reduceOption(_ && _).getOrElse(true.B)
+                val firedByBank = Wire(Vec(AccMatrixRegNBanks, Bool()))
+                val destinationByBank = Wire(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccMatrixRegNBanks max 2).W)))
+                for (sourceBank <- 0 until AccMatrixRegNBanks) {
+                    val bankMatches = (0 until AccMatrixRegNBanks).map { lane =>
+                        firedValid(lane) && firedBanks(lane) === sourceBank.U
+                    }
+                    firedByBank(sourceBank) := bankMatches.reduce(_ || _)
+                    destinationByBank(sourceBank) := Mux1H(bankMatches, candidateDestination)
+                }
+                val survivors = OmegaTopology.survivorMask(firedByBank, destinationByBank)
+                CLoadPerfectBatch := usePerfectBatchOrder && CLoadFireVec.asUInt.andR && distinctBanks &&
+                    (survivors === firedByBank.asUInt)
+                for (i <- 0 until AccMatrixRegNBanks; j <- (i + 1) until AccMatrixRegNBanks) {
+                    assert(!(CLoadFireVec(i) && CLoadFireVec(j) &&
+                        io.LoadLocalMMUIO.Request(i).bits.RequestSourceID ===
+                          io.LoadLocalMMUIO.Request(j).bits.RequestSourceID),
+                      s"accMemory fired duplicate source IDs on channels $i and $j")
+                }
+                assert(!CLoadPerfectBatch ||
+                    (CLoadFireVec.asUInt.andR && distinctBanks && survivors === firedByBank.asUInt),
+                  "accMemory perfect-batch classification disagrees with the exact route predicates")
+                when(CLoadFireVec.asUInt.orR) {
+                    CLoadSeedPointer := CLoadSeedPointer + 1.U
+                    CLoadTotalFired := CLoadTotalFired + PopCount(CLoadFireVec)
+                    when(CLoadPerfectBatch) {
+                        CLoadPerfectBatches := CLoadPerfectBatches + 1.U
+                        CLoadPerfectRequests := CLoadPerfectRequests + AccMatrixRegNBanks.U
 
-
-                    // Data is 256-bit aligned; partial Tensor_M and Tensor_K boundaries require separate handling.
-                    when(TotalRequestSizeBank === MaxRequestIter){
-                        //assert!
-                        //error!
-                    }.otherwise{
-                        TotalRequestSizeBank := TotalRequestSizeBank + 1.U
                     }
                 }
 
-                val requestStalled = ReadRequest.valid && !ReadRequest.ready
-                when(RegNext(requestStalled, false.B)) {
-                    assert(ReadRequest.valid,
-                        s"accMemory channel $bank dropped a stalled request")
-                    assert(ReadRequest.bits === RegEnable(ReadRequest.bits, requestStalled),
-                        s"accMemory channel $bank changed a stalled request payload")
-                }
-
-
-                // The response router guarantees that channel bank's response targets the same register bank,
-                // so it can be enqueued directly into fillQueues(bank).
-                val resp = io.LoadLocalMMUIO.Response(bank)
-                val respSourceID = decodeAccLoadSourceId(resp.bits.ReseponseSourceID)
-                val MatrixRegBankId = respSourceID.MatrixRegBankId
-                val MatrixRegAddr = respSourceID.MatrixRegAddr
-                val ResponseData = resp.bits.ReseponseData
-
-                val fillDataQ = fillDataQueues(bank).io
-                val fillMetaQ = fillMetaQueues(bank).io
-                resp.ready := fillDataQ.enq.ready && fillMetaQ.enq.ready
-                fillDataQ.enq.valid := resp.valid
-                fillDataQ.enq.bits := ResponseData
-                fillMetaQ.enq.valid := resp.valid
-                fillMetaQ.enq.bits := Cat(respSourceID.MatrixRegisTail, MatrixRegAddr)
-
-                when(resp.fire){
-                    assert(MatrixRegBankId === bank.U,
-                        cf"AccMemoryLegacy: response bankId mismatch on channel $bank, expected $bank but got $MatrixRegBankId. Router may be missing.")
-
-                }
-            }
-
-            val firedBanks = CLoadFireVec.zipWithIndex.map { case (fired, bank) =>
-                Mux(fired, IdealL2Banking.bankOf(io.LoadLocalMMUIO.Request(bank).bits.RequestAddr, L2NBanks), 0.U)
-            }
-            val firedValid = CLoadFireVec
-            val distinctBanks = (0 until AccMatrixRegNBanks).flatMap { i =>
-                ((i + 1) until AccMatrixRegNBanks).map { j =>
-                    !firedValid(i) || !firedValid(j) || firedBanks(i) =/= firedBanks(j)
-                }
-            }.reduceOption(_ && _).getOrElse(true.B)
-            val firedByBank = Wire(Vec(AccMatrixRegNBanks, Bool()))
-            val destinationByBank = Wire(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccMatrixRegNBanks max 2).W)))
-            for (sourceBank <- 0 until AccMatrixRegNBanks) {
-                val bankMatches = (0 until AccMatrixRegNBanks).map { lane =>
-                    firedValid(lane) && firedBanks(lane) === sourceBank.U
-                }
-                firedByBank(sourceBank) := bankMatches.reduce(_ || _)
-                destinationByBank(sourceBank) := Mux1H(bankMatches, candidateDestination)
-            }
-            val survivors = OmegaTopology.survivorMask(firedByBank, destinationByBank)
-            CLoadPerfectBatch := usePerfectBatchOrder && CLoadFireVec.asUInt.andR && distinctBanks &&
-                (survivors === firedByBank.asUInt)
-            for (i <- 0 until AccMatrixRegNBanks; j <- (i + 1) until AccMatrixRegNBanks) {
-                assert(!(CLoadFireVec(i) && CLoadFireVec(j) &&
-                    io.LoadLocalMMUIO.Request(i).bits.RequestSourceID ===
-                      io.LoadLocalMMUIO.Request(j).bits.RequestSourceID),
-                  s"accMemory fired duplicate source IDs on channels $i and $j")
-            }
-            assert(!CLoadPerfectBatch ||
-                (CLoadFireVec.asUInt.andR && distinctBanks && survivors === firedByBank.asUInt),
-              "accMemory perfect-batch classification disagrees with the exact route predicates")
-            when(CLoadFireVec.asUInt.orR) {
-                CLoadSeedPointer := CLoadSeedPointer + 1.U
-                CLoadTotalFired := CLoadTotalFired + PopCount(CLoadFireVec)
-                when(CLoadPerfectBatch) {
-                    CLoadPerfectBatches := CLoadPerfectBatches + 1.U
-                    CLoadPerfectRequests := CLoadPerfectRequests + AccMatrixRegNBanks.U
-
-                }
+            } else {
+                CLoadPerfectBatch := CLoadFireVec.asUInt.andR
             }
 
             // The fill queues hold responses in both layouts.
-            HasScarhpadWrite := fillDataQueues.map(_.io.deq.valid).reduce(_ || _)
+            HasScarhpadWrite := fillDataQueues.map(_.deq.valid).reduce(_ || _)
 
             val banks = AccMatrixRegNBanks
             val fragments = MAX_Fill_Times
             val lanes = 2 min fragments
             val phase = Seq.fill(banks)(RegInit(0.U((log2Ceil(fragments) max 1).W)))
-            val valid = VecInit(fillDataQueues.map(_.io.deq.valid))
-            val first = VecInit(fillMetaQueues.map(_.io.deq.bits(AccLoadSourceIdAddrWidth - 1, 0)))
-            val tails = fillMetaQueues.map(_.io.deq.bits(fillQueueMetaWidth - 1))
+            val valid = VecInit(fillDataQueues.map(_.deq.valid))
+            val first = VecInit(fillMetaQueues.map(_.deq.bits(AccLoadSourceIdAddrWidth - 1, 0)))
+            val tails = fillMetaQueues.map(_.deq.bits(fillQueueMetaWidth - 1))
             // Transpose may combine queue heads for the same vertical block pair.
             val heads = VecInit((0 until banks).map(i => first(i) + phase(i) * (Tensor_MN / Matrix_MN).U))
             val cursor = RegInit(0.U((log2Ceil(banks) max 1).W))
@@ -671,7 +944,7 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
             when(allow && valid.asUInt.orR && IsLoadTranspose) { cursor := seed + 1.U }
 
             def chunkWord(i: Int, slot: Int): UInt = {
-                val chunks = fillDataQueues(i).io.deq.bits.asTypeOf(Vec(fragments, UInt(AccMatrixRegEntryBitSize.W)))
+                val chunks = fillDataQueues(i).deq.bits.asTypeOf(Vec(fragments, UInt(AccMatrixRegEntryBitSize.W)))
                 if (fragments == 1) chunks(0) else chunks((phase(i) + slot.U)(log2Ceil(fragments) - 1, 0))
             }
             def chunkMask(i: Int, slot: Int): UInt = {
@@ -683,8 +956,8 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
                 val last = phase(i) +& lanes.U >= fragments.U ||
                     (tails(i) && (phase(i) +& lanes.U) * AccMatrixRegEntryByteSize.U >= TailByteMask)
                 consumed(i) := writeLane(i) && last
-                fillDataQueues(i).io.deq.ready := consumed(i)
-                fillMetaQueues(i).io.deq.ready := consumed(i)
+                fillDataQueues(i).deq.ready := consumed(i)
+                fillMetaQueues(i).deq.ready := consumed(i)
                 when(writeLane(i)) { phase(i) := Mux(last, 0.U, phase(i) + lanes.U) }
             }
             for (slot <- 0 until lanes) {
@@ -713,6 +986,10 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
               0.U,
               (CLoadPerfectRequests * 1000.U) / CLoadTotalFired)
             when(TotalLoadSize === MaxRequestIter){
+                cLoadPlan.foreach(plan => assert(plan.io.count === 0.U))
+                cLoadDescriptorValid.foreach(valid => assert(!valid))
+                delayedLoadFire.foreach(fire => assert(!fire.orR))
+                fillEnabled.foreach(_.foreach(_ := false.B))
                 memoryload_state := s_load_end
                 printf(
                   p"[accMemory][${io.DebugInfo.DebugTimeStampe}][accMemory-LOAD-END] matrixRegId=${CurrentLoadMatrixRegId} " +
