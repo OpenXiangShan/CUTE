@@ -47,7 +47,7 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
     protected val stride = RegEnable(cfg.Tensor.stride, accept)
     private val coherent = RegEnable(cfg.Conherent, accept)
     protected val taskRows = Mux(cfg.LoadTaskInfo.Is_ZeroLoad, Tensor_MN.U, cfg.MatrixRegTensor_M)
-    private val taskBeats = Mux(cfg.LoadTaskInfo.Is_ZeroLoad, (Tensor_K / outsideDataWidthByte).U, cfg.Tensor.K_Beat_Count)
+    protected val taskBeats = Mux(cfg.LoadTaskInfo.Is_ZeroLoad, (Tensor_K / outsideDataWidthByte).U, cfg.Tensor.K_Beat_Count)
     protected val rows = RegEnable(taskRows, accept)
     protected val beats = RegEnable(taskBeats, accept)
     private val tailLength = (cfg.Tensor.TailByteMask << 1) - cfg.Tensor.oddE4Tail
@@ -75,7 +75,7 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
         val beat = RegInit(0.U(beatBits.W))
         when (accept) { row := i.U; beat := 0.U }
 
-        def issue(memoryRow: UInt): (DecoupledIO[MMURequestIO], Bool) = {
+        def issue(memoryRow: UInt, addressReady: Bool = true.B): (DecoupledIO[MMURequestIO], Bool) = {
             val active = state === run && row < rows
             // Keep the bridge's existing bank field at addrBits. Only the
             // executing loader interprets the high coordinate bits on return.
@@ -83,14 +83,18 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
             require(tag.getWidth <= 60)
             val offer = Wire(Decoupled(new MMURequestIO))
             offer.bits := 0.U.asTypeOf(offer.bits)
-            offer.valid := active && !zero
+            offer.valid := active && !zero && addressReady
             offer.bits.IsTranspose := transpose
             offer.bits.RequestMask := Fill(MMUMaskWidth, true.B)
             offer.bits.RequestConherent := coherent
             offer.bits.RequestSourceID := tag
 
             val line = io.lines(i)
-            val buffered = Queue(io.LocalMMUIO.Response(i), TrLoadResponseFifoDepth, pipe = true, flow = true)
+            val buffered = if (FramedMemoryIssue && TrLoadResponseFifoDepth >= 2) {
+                val queue = Module(new MemoryHeadQueue(new MMUResponseIO, TrLoadResponseFifoDepth))
+                queue.io.enq <> io.LocalMMUIO.Response(i)
+                queue.io.deq
+            } else Queue(io.LocalMMUIO.Response(i), TrLoadResponseFifoDepth, pipe = true, flow = true)
             val id = buffered.bits.ReseponseSourceID >> addrBits
             val outer = Mux(zero, row, id(rowBits - 1, 0))
             val k = Mux(zero, beat, id(rowBits + beatBits - 1, rowBits))
