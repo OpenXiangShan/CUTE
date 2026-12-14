@@ -53,6 +53,8 @@
           - build.sbt
           - '*.sc'
           - .mill-version
+          - .cute-test-version
+          - .difftest-version
           - .gitignore
           - .gitmodules
 

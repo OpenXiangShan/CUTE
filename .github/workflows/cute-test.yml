@@ -1,0 +1,161 @@
+name: CUTE-Test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: cute-eda
+    timeout-minutes: 60
+    env:
+      RUN_DIR: /nfs/home/cirunner/ci-runner-cute/state/cute-test/${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      # A retry of just the tests must use the original build's directory.
+      run_dir: ${{ env.RUN_DIR }}
+      cases: >-
+        [
+          "nemu_ctrl_smoke",
+          "ame-gemm",
+          "ame-ls-ab",
+          "ame-ls-whole"
+        ]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read dependency versions
+        id: versions
+        run: |
+          difftest=$(head -n 1 .difftest-version)
+          cute_test=$(head -n 1 .cute-test-version)
+          test -n "$difftest"
+          test -n "$cute_test"
+
+          echo "difftest=$difftest" >> "$GITHUB_OUTPUT"
+          echo "cute-test=$cute_test" >> "$GITHUB_OUTPUT"
+      - name: Check out Difftest
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: OpenXiangShan/difftest
+          ref: ${{ steps.versions.outputs.difftest }}
+          path: difftest
+          persist-credentials: false
+      - name: Check out CUTE-Test
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: OpenXiangShan/CUTE-Test
+          ref: ${{ steps.versions.outputs.cute-test }}
+          path: CUTE-Test
+          submodules: true
+          persist-credentials: false
+      - name: Initialize CUTE
+        run: make init
+      - name: Build the Ctrl runner, NEMU and smoke workload
+        env:
+          TMPDIR: ${{ runner.temp }}
+          JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=${{ runner.temp }}
+        run: |
+          umask 027
+          # TestTop also writes auxiliary files relative to the CUTE checkout.
+          mkdir -p build "$RUN_DIR"
+          exec > "$RUN_DIR/build.log" 2>&1
+          # Disable NEMU's local build-tracing commit in CI.
+          make -C CUTE-Test nemu-ctrl git_commit=
+          prefix=${RISCV_PREFIX:-riscv64-unknown-elf-}
+          command -v "${prefix}as" >/dev/null || prefix=riscv64-linux-gnu-
+          make -C CUTE-Test nemu-ctrl-workload RISCV_PREFIX="$prefix"
+          make -C CUTE-Test CUTE_PATH="$GITHUB_WORKSPACE" CUTE_TEST_BUILD_TESTS=OFF configure
+          cmake --build CUTE-Test/build/cmake --target cute_nemu_ctrl_runner --parallel 16
+          cp CUTE-Test/build/cmake/cute_nemu_ctrl_runner \
+             CUTE-Test/third_party/NEMU/build/riscv64-nemu-interpreter-so \
+             CUTE-Test/workloads/nemu_ctrl_smoke.bin "$RUN_DIR/"
+
+  test:
+    name: Test (${{ matrix.case }})
+    needs: build
+    runs-on: cute-eda
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.build.outputs.cases) }}
+    steps:
+      - name: Run CUTE-Test
+        working-directory: ${{ runner.temp }}
+        env:
+          RUN_DIR: ${{ needs.build.outputs.run_dir }}
+          XSAI_WORKLOADS: /nfs/home/share/ci-workloads
+          CASE: ${{ matrix.case }}
+        run: |
+          umask 027
+          result="$RUN_DIR/$CASE.tsv"
+          : > "$result"
+          install -m 700 "$RUN_DIR/cute_nemu_ctrl_runner" "$RUN_DIR/riscv64-nemu-interpreter-so" .
+          if [[ "$CASE" == nemu_ctrl_smoke ]]; then
+            workload="$RUN_DIR/$CASE.bin"
+          else
+            workload="$XSAI_WORKLOADS/$CASE/$CASE.bin"
+          fi
+          SECONDS=0
+          status=PASS
+          if ! timeout -k 10s 3m ./cute_nemu_ctrl_runner \
+              --nemu-ctrl ./riscv64-nemu-interpreter-so \
+              --workload "$workload" \
+              > "$RUN_DIR/$CASE.log" 2>&1; then
+            status=FAIL
+            echo "::error::$CASE failed"
+          fi
+          printf '%s\t%ds\n' "$status" "$SECONDS" > "$result"
+          [[ "$status" == PASS ]]
+
+  summary:
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: cute-eda
+    timeout-minutes: 5
+    steps:
+      - name: Summarize CUTE-Test
+        env:
+          RUN_DIR: ${{ needs.build.outputs.run_dir }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+          CASES: ${{ needs.build.outputs.cases }}
+        working-directory: ${{ runner.temp }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+          from pathlib import Path
+
+          sys.stdout = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          build, test = os.environ["BUILD"], os.environ["TEST"]
+          print(f"## CUTE-Test (NEMU Ctrl)\nBuild **{build}** · Tests **{test}**\n")
+          if build != "success":
+              sys.exit(1)
+
+          print("| Case | Result | Time |\n|---|---|---:|")
+          run_dir = Path(os.environ["RUN_DIR"])
+          cases = json.loads(os.environ["CASES"])
+          passed = 0
+          for name in cases:
+              report = run_dir / f"{name}.tsv"
+              fields = report.read_text().split() if report.is_file() else []
+              status, duration = fields if len(fields) == 2 else ("MISSING", "—")
+              print(f"| `{name}` | {status} | {duration} |")
+              passed += status == "PASS"
+
+          print(f"\n**{passed}/{len(cases)} cases passed**")
+          sys.exit(test != "success" or passed != len(cases))
