@@ -417,7 +417,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     
     val MTE = Module(new MatrixTE)
 
-    val MMU = Module(new LocalMMU)
+    val MMU = Module(new LocalMMU(accLoadPrechecked = FramedMemoryIssue, productionRequests = true))
 
     //debug reg
     val DebugTimeStampe = RegInit(0.U(32.W))

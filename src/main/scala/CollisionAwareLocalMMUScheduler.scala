@@ -3,7 +3,7 @@ package cute
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
-import utility.XSPerfAccumulate
+import utility.{ParallelMux, XSPerfAccumulate}
 
 object LocalMMUSourceClass {
   val AccLoader0 = 0
@@ -28,10 +28,9 @@ class LocalMMUSchedulerCandidate(val bankCount: Int)(implicit p: Parameters) ext
 }
 
 /**
- * Admit current candidates in CLoad > A > AScale > B > BScale > CStore order.
- * This is a combinational Decoupled arbiter: only fire transfers ownership.
- * In particular, grouped arbiters and allocated source IDs may change while
- * stalled, so no unaccepted payload or route is reserved here.
+ * Arbitrate ACC loads, TR loads and scales, then ACC and TR stores.
+ * Framed admission selects one source and allocates a frame on fire. The
+ * legacy path admits compatible lanes from multiple sources in one cycle.
  */
 class CollisionAwareLocalMMUScheduler(
   laneCount: Int,
@@ -43,9 +42,12 @@ class CollisionAwareLocalMMUScheduler(
   aLegacy: Boolean,
   bLegacy: Boolean,
   cLoadLegacy: Boolean,
-  cStoreLegacy: Boolean
+  cStoreLegacy: Boolean,
+  cLoadPrechecked: Boolean = false,
+  framedAdmission: Boolean = false
 )(implicit p: Parameters) extends CuteModule {
   require(isPow2(laneCount) && laneCount == bankCount)
+  require(!cLoadPrechecked || (!cLoadLegacy && cLoadResponseChannels == laneCount))
 
   private val ownerWidth = log2Ceil(LocalMMUSourceClass.Count + 1)
 
@@ -53,7 +55,12 @@ class CollisionAwareLocalMMUScheduler(
     val candidates = Flipped(Vec(LocalMMUSourceClass.Count,
       Vec(laneCount, Decoupled(new LocalMMUSchedulerCandidate(bankCount)))))
     val llc = Vec(laneCount, Decoupled(new MMURequestIO))
+    val sourceGrant = Output(Vec(LocalMMUSourceClass.Count, UInt(laneCount.W)))
+    val frameWinner = Option.when(framedAdmission)(Output(UInt(LocalMMUSourceClass.Count.W)))
+    val frameSpace = Option.when(framedAdmission)(Input(Bool()))
+    val allocPermit = Option.when(framedAdmission)(Input(UInt(laneCount.W)))
     val selectedOwner = Output(Vec(laneCount, UInt(ownerWidth.W)))
+    val selectedBank = Option.when(framedAdmission)(Output(Vec(laneCount, UInt(log2Ceil(bankCount).W))))
     val survivor = Output(Vec(4, UInt(laneCount.W)))
     val collisionMasked = Output(Vec(4, UInt(laneCount.W)))
     val evaluated = Output(Vec(LocalMMUSourceClass.Count, UInt(laneCount.W)))
@@ -124,8 +131,8 @@ class CollisionAwareLocalMMUScheduler(
       val duplicate = (0 until lane).map { earlier =>
         io.candidates(source)(earlier).valid && candidateEligible(earlier) &&
           io.candidates(source)(earlier).bits.physicalInput === candidate.bits.physicalInput
-      }.reduceOption(_ || _).getOrElse(false.B)
-      candidate.valid && candidateEligible(lane) && !duplicate
+      }
+      candidate.valid && candidateEligible(lane) && !(if (duplicate.isEmpty) false.B else VecInit(duplicate).asUInt.orR)
     }
     VecInit(accepted).asUInt
   }
@@ -140,6 +147,40 @@ class CollisionAwareLocalMMUScheduler(
     LocalMMUSourceClass.TrStorer0
   )
 
+  if (cLoadPrechecked) {
+    val candidates = io.candidates(LocalMMUSourceClass.AccLoader0)
+    val conflicts = OmegaTopology.routeConflicts(
+      candidates.map(_.bits.physicalInput), candidates.map(_.bits.returnBank), laneCount)
+    for (i <- 0 until laneCount; j <- 0 until i) {
+      assert(!(candidates(i).valid && candidates(j).valid && conflicts(i)(j)),
+        "Prechecked C-load requests must have distinct L2 banks and compatible Omega routes")
+    }
+  }
+
+  private def sourceMask(source: Int, tierEligible: Seq[Bool]): UInt = source match {
+      case LocalMMUSourceClass.AccLoader0 if cLoadPrechecked =>
+        VecInit(io.candidates(source).map(_.valid)).asUInt
+      case LocalMMUSourceClass.AccLoader0 =>
+        domainMask(source, cLoadResponseChannels, cLoadLegacy, tierEligible)
+      case LocalMMUSourceClass.AccStorer0 if FramedMemoryIssue && cStoreLegacy && laneCount == 8 =>
+        val mask = identityMask(source, tierEligible)
+        assert(mask === domainMask(source, cStoreResponseChannels, legacy = true, tierEligible))
+        mask
+      case LocalMMUSourceClass.AccStorer0 =>
+        domainMask(source, cStoreResponseChannels, cStoreLegacy, tierEligible)
+      case LocalMMUSourceClass.TrStorer0 =>
+        identityMask(source, tierEligible)
+      case LocalMMUSourceClass.TrLoader0 =>
+        if (!aLegacy && laneCount == 8 && aResponseChannels == laneCount) identityMask(source, tierEligible)
+        else domainMask(source, aResponseChannels, aLegacy, tierEligible)
+      case LocalMMUSourceClass.TrLoader1 =>
+        if (!bLegacy && laneCount == 8 && bResponseChannels == laneCount) identityMask(source, tierEligible)
+        else domainMask(source, bResponseChannels, bLegacy, tierEligible)
+      case _ if FramedMemoryIssue => identityMask(source, tierEligible)
+      case _ => VecInit((0 until laneCount).map(lane =>
+        io.candidates(source)(lane).valid && tierEligible(lane))).asUInt
+    }
+
   // Commit tiers progressively. Request lanes and addressed L2 banks selected
   // by higher-priority traffic are unavailable to lower tiers.
   val selectedBySource = Wire(Vec(LocalMMUSourceClass.Count, UInt(laneCount.W)))
@@ -150,46 +191,53 @@ class CollisionAwareLocalMMUScheduler(
   survivorBySource := VecInit(Seq.fill(LocalMMUSourceClass.Count)(0.U(laneCount.W)))
   evaluatedBySource := VecInit(Seq.fill(LocalMMUSourceClass.Count)(0.U(laneCount.W)))
   collisionBySource := VecInit(Seq.fill(LocalMMUSourceClass.Count)(0.U(laneCount.W)))
-  var occupiedLanes: Seq[Bool] = Seq.fill(laneCount)(false.B)
-  var occupiedPhysicalInputs: Seq[Bool] = Seq.fill(bankCount)(false.B)
-  for (source <- priorityOrder) {
-    val tierEligible = (0 until laneCount).map { lane =>
-      val candidate = io.candidates(source)(lane)
-      val physicalFree = Mux1H((0 until bankCount).map(physical =>
-        (candidate.bits.physicalInput === physical.U) -> !occupiedPhysicalInputs(physical)))
-      !occupiedLanes(lane) && physicalFree
+  io.frameWinner.foreach(_ := 0.U)
+  if (FramedMemoryIssue) {
+    val allLanes = Seq.fill(laneCount)(true.B)
+    val offeredMasks = priorityOrder.map(source => VecInit(io.candidates(source).map(_.valid)).asUInt)
+    val active = VecInit(offeredMasks.map(_.orR)).asUInt
+    val winner = VecInit(priorityOrder.indices.map { index =>
+      val higherPriorityActive = if (index == 0) false.B else active(index - 1, 0).orR
+      active(index) && !higherPriorityActive
+    }).asUInt
+    io.frameWinner.foreach(_ := VecInit((0 until LocalMMUSourceClass.Count).map(source =>
+      winner(priorityOrder.indexOf(source)))).asUInt)
+    val sourceMasks = priorityOrder.map(source => sourceMask(source, allLanes))
+    assert(PopCount(winner) <= 1.U)
+    for ((source, index) <- priorityOrder.zipWithIndex) {
+      val mask = sourceMasks(index)
+      val offered = offeredMasks(index)
+      assert(!winner(index) || mask.orR, "LocalMMU active source must have an eligible lane")
+      selectedBySource(source) := Mux(winner(index), mask, 0.U)
+      survivorBySource(source) := mask
+      evaluatedBySource(source) := Mux(winner(index), offered, 0.U)
+      collisionBySource(source) := Mux(winner(index), offered & ~mask, 0.U)
     }
-    val tierSurvivor = source match {
-      case LocalMMUSourceClass.AccLoader0 =>
-        domainMask(source, cLoadResponseChannels, cLoadLegacy, tierEligible)
-      case LocalMMUSourceClass.AccStorer0 =>
-        domainMask(source, cStoreResponseChannels, cStoreLegacy, tierEligible)
-      // Store response channels carry only acknowledgements; no Omega data
-      // routing restriction. The selected store backend limits requests.
-      case LocalMMUSourceClass.TrStorer0 =>
-        identityMask(source, tierEligible)
-      case LocalMMUSourceClass.TrLoader0 =>
-        if (!aLegacy && laneCount == 8 && aResponseChannels == laneCount) identityMask(source, tierEligible)
-        else domainMask(source, aResponseChannels, aLegacy, tierEligible)
-      case LocalMMUSourceClass.TrLoader1 =>
-        if (!bLegacy && laneCount == 8 && bResponseChannels == laneCount) identityMask(source, tierEligible)
-        else domainMask(source, bResponseChannels, bLegacy, tierEligible)
-      case _ => VecInit((0 until laneCount).map(lane =>
+  } else {
+    var occupiedLanes: Seq[Bool] = Seq.fill(laneCount)(false.B)
+    var occupiedPhysicalInputs: Seq[Bool] = Seq.fill(bankCount)(false.B)
+    for (source <- priorityOrder) {
+      val tierEligible = (0 until laneCount).map { lane =>
+        val candidate = io.candidates(source)(lane)
+        val physicalFree = Mux1H((0 until bankCount).map(physical =>
+          (candidate.bits.physicalInput === physical.U) -> !occupiedPhysicalInputs(physical)))
+        !occupiedLanes(lane) && physicalFree
+      }
+      val tierSurvivor = sourceMask(source, tierEligible)
+      val evaluated = VecInit((0 until laneCount).map(lane =>
         io.candidates(source)(lane).valid && tierEligible(lane))).asUInt
-    }
-    val evaluated = VecInit((0 until laneCount).map(lane =>
-      io.candidates(source)(lane).valid && tierEligible(lane))).asUInt
-    val selected = (0 until laneCount).map { lane =>
-      io.candidates(source)(lane).valid && tierEligible(lane) && tierSurvivor(lane)
-    }
-    survivorBySource(source) := tierSurvivor
-    evaluatedBySource(source) := evaluated
-    collisionBySource(source) := evaluated & ~tierSurvivor
-    selectedBySource(source) := VecInit(selected).asUInt
-    occupiedLanes = occupiedLanes.zip(selected).map { case (occupied, wins) => occupied || wins }
-    occupiedPhysicalInputs = occupiedPhysicalInputs.zipWithIndex.map { case (occupied, physical) =>
-      occupied || (0 until laneCount).map(lane =>
-        selected(lane) && io.candidates(source)(lane).bits.physicalInput === physical.U).reduce(_ || _)
+      val selected = (0 until laneCount).map { lane =>
+        io.candidates(source)(lane).valid && tierEligible(lane) && tierSurvivor(lane)
+      }
+      survivorBySource(source) := tierSurvivor
+      evaluatedBySource(source) := evaluated
+      collisionBySource(source) := evaluated & ~tierSurvivor
+      selectedBySource(source) := VecInit(selected).asUInt
+      occupiedLanes = occupiedLanes.zip(selected).map { case (occupied, wins) => occupied || wins }
+      occupiedPhysicalInputs = occupiedPhysicalInputs.zipWithIndex.map { case (occupied, physical) =>
+        occupied || (0 until laneCount).map(lane =>
+          selected(lane) && io.candidates(source)(lane).bits.physicalInput === physical.U).reduce(_ || _)
+      }
     }
   }
   io.survivor := VecInit(
@@ -206,6 +254,7 @@ class CollisionAwareLocalMMUScheduler(
   )
   for (source <- 0 until LocalMMUSourceClass.Count) {
     val offered = VecInit(io.candidates(source).map(_.valid)).asUInt
+    io.sourceGrant(source) := selectedBySource(source)
     io.evaluated(source) := evaluatedBySource(source)
     io.priorityBlocked(source) := offered & ~evaluatedBySource(source)
     io.selectedFire(source) := VecInit(io.candidates(source).map(_.fire)).asUInt
@@ -219,17 +268,30 @@ class CollisionAwareLocalMMUScheduler(
   io.cLoadRefill := io.collisionMasked(0) & abRefillFire
 
   for (lane <- 0 until laneCount) {
-    val selected = VecInit(selectedBySource.map(_(lane)))
-    val hasOwner = selected.asUInt.orR
-    io.llc(lane).valid := hasOwner
-    io.llc(lane).bits := Mux1H(selected.toSeq, io.candidates.map(_(lane).bits.request))
-    io.selectedOwner(lane) := Mux(hasOwner, OHToUInt(selected.asUInt), LocalMMUSourceClass.None.U)
-
-    for (source <- 0 until LocalMMUSourceClass.Count) {
-      io.candidates(source)(lane).ready := io.llc(lane).ready && selected(source)
+    val grants = selectedBySource.map(_(lane))
+    val selected = Wire(UInt(ownerWidth.W))
+    selected := LocalMMUSourceClass.None.U
+    for (source <- priorityOrder) {
+      when(grants(source)) {
+        selected := source.U
+      }
     }
 
-    assert(PopCount(selected) <= 1.U, s"LocalMMU LLC lane $lane selected multiple owners")
+    // ParallelMux masks each request with its grant, including an all-zero result for an idle lane.
+    val requests = io.candidates.map(_(lane).bits.request)
+    io.llc(lane).bits := ParallelMux(grants, requests)
+    io.selectedBank.foreach(_(lane) := Mux1H(grants, io.candidates.map(_(lane).bits.physicalInput)))
+    io.llc(lane).valid := VecInit(grants).asUInt.orR
+    io.selectedOwner(lane) := selected
+
+    for (source <- 0 until LocalMMUSourceClass.Count) {
+      val permit = if (framedAdmission)
+        io.frameSpace.get && (!requests(source).UseAllocatedSourceID || io.allocPermit.get(lane))
+      else io.llc(lane).ready
+      io.candidates(source)(lane).ready := grants(source) && permit
+    }
+
+    assert(PopCount(grants) <= 1.U, s"LocalMMU LLC lane $lane granted multiple owners")
   }
 
   for (source <- 0 until LocalMMUSourceClass.Count) {
