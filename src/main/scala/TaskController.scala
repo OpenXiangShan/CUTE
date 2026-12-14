@@ -672,8 +672,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val matrixPrefetch = io.matrixPrefetch.get
     val startingCompute = issueFire && issueSlot.opKind === TaskCtrlOpKind.Compute
     matrixPrefetch.compute.valid := fuCompute.busy || startingCompute
-    matrixPrefetch.compute.bits := Mux(startingCompute, issueSlot.seqId,
-      slots(fuCompute.ownerSlot).seqId)
+    matrixPrefetch.compute.bits := Mux(startingCompute, issuePayload.seqId,
+      slotPayloads(fuCompute.ownerSlot).seqId)
     val allocPrefetchStream = prefetchStreamForOp(deqOpKind)
     val allocOuterCount = MuxLookup(deqOpKind.asUInt, 0.U)(Seq(
       TaskCtrlOpKind.LoadA.asUInt -> Mux(deqLsu.transpose, deqLsu.column, deqLsu.row),
