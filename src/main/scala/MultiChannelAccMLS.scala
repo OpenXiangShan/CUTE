@@ -1050,25 +1050,59 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     override protected def sendStoreLines(output: StoreOutput): Unit = {
         import output._
         val banks = AccMatrixRegNBanks
+        class StoreBeat extends Bundle {
+            val data = UInt(outsideDataWidth.W)
+            val address = Option.when(FramedMemoryIssue)(UInt(MMUAddrWidth.W))
+        }
+        val queueDepth = 4
+        val groupDelta = Option.when(FramedMemoryIssue) {
+            val rowStep = (stride << log2Ceil(banks))(MMUAddrWidth - 1, 0)
+            val lastBeatOffset = (beats - 1.U) << log2Ceil(outsideDataWidthByte)
+            RegEnable(MemoryAddressAdd.subtract(rowStep, lastBeatOffset), init)
+        }
         for (lane <- 0 until banks) {
-            val q = Module(new Queue(UInt(outsideDataWidth.W), 4)).suggestName(s"storeLane${lane}Queue")
-            q.io.enq.valid := enqueue(lane)
-            q.io.enq.bits := payload(lane)
-            assert(!q.io.enq.valid || q.io.enq.ready)
+            val name = s"storeLane${lane}Queue"
+            val q = if (FramedMemoryIssue) Module(new MemoryHeadQueue(new StoreBeat, queueDepth)).suggestName(name).io
+                else Module(new Queue(new StoreBeat, queueDepth)).suggestName(name).io
+            q.enq.valid := enqueue(lane)
+            q.enq.bits.data := payload(lane)
+            assert(!q.enq.valid || q.enq.ready)
+            for (delta <- groupDelta) {
+                val position = new SplitBeatAddress(MMUAddrWidth)
+                val beat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+                val last = Reg(Bool())
+                val singleBeat = RegEnable(beats === 1.U, init)
+                val beforeLast = RegEnable(beats - 2.U, init)
+                q.enq.bits.address.get := position.address
+                when(init) {
+                    position.initialize(base, stride * lane.U)
+                    beat := 0.U
+                    last := beats === 1.U
+                }.elsewhen(q.enq.fire) {
+                    position.advance(Mux(last, delta, outsideDataWidthByte.U))
+                    beat := Mux(last, 0.U, beat + 1.U)
+                    last := Mux(last, singleBeat, beat === beforeLast)
+                }
+            }
             val row = RegInit(lane.U(MatrixRegMaxTensorDimBitSize.W))
             val colBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
             val issued = RegInit(0.U(countWidth.W))
-            request(lane, lane.U((log2Ceil(banks) max 1).W), q.io.deq.bits, q.io.deq.valid, row, colBeat, issued)
-            q.io.deq.ready := working && memory.Request(lane).ready
-            advance(q.io.deq.fire, row, colBeat, lane)
-            when(init) { issued := 0.U }.elsewhen(q.io.deq.fire) { issued := issued + 1.U }
+            request(lane, lane.U((log2Ceil(banks) max 1).W), q.deq.bits.data, q.deq.valid,
+                q.deq.bits.address.getOrElse(address(row, colBeat)), issued)
+            q.deq.ready := working && memory.Request(lane).ready
+            advance(q.deq.fire, row, colBeat, lane)
+            when(q.deq.fire) { q.deq.bits.address.foreach(a => assert(a === address(row, colBeat))) }
+            when(init) { issued := 0.U }.elsewhen(q.deq.fire) { issued := issued + 1.U }
             if (!AccStorer0DirectAckCountMode) {
                 val retired = RegInit(0.U(countWidth.W))
                 when(init) { retired := 0.U }.elsewhen(memory.Response(lane).fire) { retired := retired + 1.U }
                 assert(retired <= issued, "Unexpected routed ACC store acknowledgement")
             }
-            // Reserve space for the synchronous read returning in this cycle.
-            space(lane) := (q.io.count +& q.io.enq.valid) < 4.U
+            // Reserve space for the synchronous read returning to this queue.
+            space(lane) := (if (FramedMemoryIssue) {
+                val reserved = q.count +& q.enq.fire.asUInt + returningNext(lane).asUInt - q.deq.fire.asUInt
+                RegNext(reserved < queueDepth.U, true.B)
+            } else (q.count +& q.enq.valid) < queueDepth.U)
         }
     }
 

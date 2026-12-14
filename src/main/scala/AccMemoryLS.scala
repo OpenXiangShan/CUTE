@@ -805,7 +805,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         val sendRow = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
         val sendBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
         val last = lane === (banks - 1).U || sendRow + lane === rows - 1.U
-        request(0, lane, groups.io.deq.bits(lane), groups.io.deq.valid, sendRow + lane, sendBeat, sentCount)
+        request(0, lane, groups.io.deq.bits(lane), groups.io.deq.valid, address(sendRow + lane, sendBeat), sentCount)
         groups.io.deq.ready := memory.Request(0).fire && last
         when(init) { lane := 0.U }.elsewhen(memory.Request(0).fire) { lane := Mux(last, 0.U, lane + 1.U) }
         advance(groups.io.deq.fire, sendRow, sendBeat, 0)
@@ -830,8 +830,9 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 trait AccStorePath { this: CuteModule =>
     protected final class StoreOutput(
         val memory: LocalMMUIO, val working: Bool, val init: Bool, val rows: UInt, val countWidth: Int,
-        val payload: Vec[UInt], val enqueue: Vec[Bool], val space: Vec[Bool], val sentCount: UInt,
-        val request: (Int, UInt, UInt, Bool, UInt, UInt, UInt) => Unit,
+        val payload: Vec[UInt], val enqueue: Vec[Bool], val returningNext: Vec[Bool],
+        val space: Vec[Bool], val sentCount: UInt, val base: UInt, val stride: UInt, val beats: UInt,
+        val address: (UInt, UInt) => UInt, val request: (Int, UInt, UInt, Bool, UInt, UInt) => Unit,
         val advance: (Bool, UInt, UInt, Int) => Unit
     )
     protected def sendStoreLines(output: StoreOutput): Unit
@@ -902,6 +903,7 @@ trait AccStorePath { this: CuteModule =>
         val demand = Wire(Vec(banks, Bool()))
         wantRead := working && demand.asUInt.orR
         val enqueue = Wire(Vec(banks, Bool()))
+        val returningNext = Wire(Vec(banks, Bool()))
         val readPort = reg.ReadRequestToMatrixReg
         val payload = Wire(Vec(banks, UInt(outsideDataWidth.W)))
         for (bank <- 0 until banks) {
@@ -913,6 +915,7 @@ trait AccStorePath { this: CuteModule =>
             val returnedPhase = RegEnable(activePhase, readBank(bank))
             val emit = RegNext(readBank(bank) && (!joint || lanes(bank)), false.B)
             enqueue(bank) := emit && returnedPhase === (phases - 1).U
+            returningNext(bank) := readBank(bank) && (!joint || lanes(bank)) && activePhase === (phases - 1).U
             def blockOffset(b: UInt, p: UInt, slot: Int): UInt =
                 (b << log2Ceil(chunks)) + (p << log2Ceil(slots)) + slot.U
             for (slot <- 0 until 2) {
@@ -956,11 +959,12 @@ trait AccStorePath { this: CuteModule =>
 
         val sentCount = RegInit(0.U(countWidth.W))
         val ackCount = RegInit(0.U(countWidth.W))
-        val total = rows * beats
-        def request(port: Int, lane: UInt, data: UInt, valid: Bool, row: UInt, colBeat: UInt, serial: UInt): Unit = {
+        val total = if (FramedMemoryIssue && !legacy) RegEnable(rows * beats, init) else rows * beats
+        def address(row: UInt, beat: UInt): UInt = base + row * stride + (beat << log2Ceil(outsideDataWidthByte))
+        def request(port: Int, lane: UInt, data: UInt, valid: Bool, address: UInt, serial: UInt): Unit = {
             val req = memory.Request(port)
             req.valid := valid && working
-            req.bits.RequestAddr := base + row * stride + (colBeat << log2Ceil(outsideDataWidthByte))
+            req.bits.RequestAddr := address
             req.bits.RequestConherent := coherent
             req.bits.RequestType_isWrite := true.B
             req.bits.UseAllocatedSourceID := legacy.B
@@ -971,16 +975,20 @@ trait AccStorePath { this: CuteModule =>
             req.bits.MatrixPrefetchTag.foreach(_ := 0.U)
             req.bits.MatrixTraceTag.zip(trace).foreach { case (to, from) => to := from }
         }
-        sendStoreLines(new StoreOutput(memory, working, init, rows, countWidth, payload, enqueue, space,
-            sentCount, request, advance))
+        sendStoreLines(new StoreOutput(memory, working, init, rows, countWidth, payload, enqueue, returningNext,
+            space, sentCount, base, stride, beats, address, request, advance))
         val responses = if (legacy) memory.Response.take(1) else memory.Response.toSeq
         responses.foreach(_.ready := working)
+        val sentNow = PopCount(memory.Request.map(_.fire))
+        val ackedNow = PopCount(responses.map(_.fire))
+        val sent = if (FramedMemoryIssue && !legacy) RegNext(sentNow, 0.U(sentNow.getWidth.W)) else sentNow
+        val acked = if (FramedMemoryIssue && !legacy) RegNext(ackedNow, 0.U(ackedNow.getWidth.W)) else ackedNow
         when(init) {
             sentCount := 0.U
             ackCount := 0.U
         }.elsewhen(working) {
-            sentCount := sentCount + PopCount(memory.Request.map(_.fire))
-            ackCount := ackCount + PopCount(responses.map(_.fire))
+            when(sent.orR) { sentCount := sentCount + sent }
+            when(acked.orR) { ackCount := ackCount + acked }
             assert(ackCount <= sentCount && sentCount <= total, "ACC store transaction count mismatch")
         }
         working && ackCount === total && sentCount === total
