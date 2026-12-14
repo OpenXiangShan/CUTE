@@ -13,6 +13,41 @@ class RoutedResponse(val dataWidth: Int, val sourceIdWidth: Int) extends Bundle 
   val coherent = Bool()
 }
 
+/** Two entries with the non-flowing, non-pipelined Queue handshake. */
+private[cute] class ResponseHeadQueue(gen: RoutedResponse) extends Module {
+  val io = IO(new QueueIO(gen, 2))
+  // In the full-width fabric each route bit is a literal SID bit. Keeping it
+  // in the fixed head/spill word keeps route, metadata, and data in sync.
+  val head = Reg(chiselTypeOf(io.enq.bits))
+  val spill = Reg(chiselTypeOf(io.enq.bits))
+  val headValid = RegInit(false.B)
+  val spillValid = RegInit(false.B)
+
+  io.enq.ready := !spillValid
+  io.deq.valid := headValid
+  io.deq.bits := head
+  io.count := Cat(spillValid, headValid && !spillValid)
+
+  val push = io.enq.fire
+  val pop = io.deq.fire
+  val holdHead = headValid && !pop
+  val promote = spillValid && pop
+  val writeHead = push && !holdHead
+  val writeSpill = push && holdHead
+
+  when(promote || writeHead) {
+    head := Mux(promote, spill, io.enq.bits)
+  }
+  when(writeSpill) {
+    spill := io.enq.bits
+  }
+  headValid := holdHead || spillValid || writeHead
+  spillValid := (spillValid && !pop) || writeSpill
+
+  assert(!spillValid || headValid)
+  assert(!(promote && writeHead))
+}
+
 class OmegaRouteToken(val laneCount: Int) extends Bundle {
   val valid = Bool()
   val destinationLane = UInt(log2Ceil(laneCount max 2).W)
@@ -353,7 +388,7 @@ class OmegaResponseRouter(
   } else if (narrowControl) {
     val first = Seq.fill(n / 2)(Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth))))
     val cut = Seq.tabulate(n) { lane =>
-      Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2, pipe = false, flow = false))
+      Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
         .suggestName(s"stage1_lane${lane}_queue")
     }
     for (i <- 0 until n) {

@@ -74,15 +74,20 @@ class ResponseChannelBridge(
     routed.bits.sourceId := io.in(channel).bits.ReseponseSourceID
     routed.bits.coherent := Mux(hasDataPayload.B, io.in(channel).bits.ReseponseConherent, false.B)
     if (EnableOmegaInputQueue) {
-      val queue = Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2, pipe = !FramedMemoryIssue, flow = !FramedMemoryIssue))
-        .suggestName(s"${nameContext}_omega_input${channel}_queue")
-      queue.io.enq <> routed
+      val queueName = s"${nameContext}_omega_input${channel}_queue"
+      val queue = if (fullWidthFramed) {
+        Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth))).suggestName(queueName).io
+      } else {
+        Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2,
+          pipe = !FramedMemoryIssue, flow = !FramedMemoryIssue)).suggestName(queueName).io
+      }
+      queue.enq <> routed
       io.in(channel).ready := routed.ready
       XSPerfAccumulate(s"CUTE_${nameContext}_omega_input_head_stall_$channel",
-        queue.io.deq.valid && !queue.io.deq.ready)
-      XSPerfAccumulate(s"CUTE_${nameContext}_omega_input_occupancy_$channel", queue.io.count)
-      XSPerfAccumulate(s"CUTE_${nameContext}_omega_input_full_$channel", queue.io.count === 2.U)
-      queue.io.deq
+        queue.deq.valid && !queue.deq.ready)
+      XSPerfAccumulate(s"CUTE_${nameContext}_omega_input_occupancy_$channel", queue.count)
+      XSPerfAccumulate(s"CUTE_${nameContext}_omega_input_full_$channel", queue.count === 2.U)
+      queue.deq
     } else {
       io.in(channel).ready := routed.ready
       routed
