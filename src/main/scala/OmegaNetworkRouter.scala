@@ -200,44 +200,45 @@ object VerilogNameHelper {
   * based on its `sel` bit.  If both inputs target the same output, in0 wins and
   * in1 is back-pressured.
   */
-class OmegaSwitch[T <: Data](gen: T) extends Module {
+class OmegaSwitch[T <: Data](gen: T, holdStalledOutput: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val in = Flipped(Vec(2, Decoupled(gen)))
     val out = Vec(2, Decoupled(gen))
     val sel = Input(Vec(2, Bool())) // false -> out(0), true -> out(1)
+    val blockedByConflict = Output(Vec(2, Bool()))
   })
 
-  // Defaults
-  io.in(0).ready := false.B
-  io.in(1).ready := false.B
-  io.out(0).valid := false.B
-  io.out(1).valid := false.B
-  io.out(0).bits := DontCare
-  io.out(1).bits := DontCare
+  val grants = Wire(Vec(2, Vec(2, Bool())))
+  for (port <- 0 until 2) {
+    val other = 1 - port
+    val preferredRequest = io.in(port).valid && io.sel(port) === port.U
+    val otherRequest = io.in(other).valid && io.sel(other) === port.U
+    val out = io.out(port)
+    val prefer = if (holdStalledOutput) {
+      val locked = RegInit(false.B)
+      val lockedPreferred = Reg(Bool())
+      val select = Mux(locked, lockedPreferred, preferredRequest)
+      locked := out.valid && !out.ready
+      when(out.valid && !out.ready) { lockedPreferred := select }
+      when(locked) {
+        assert(Mux(lockedPreferred, preferredRequest, otherRequest))
+      }
+      select
+    } else {
+      preferredRequest
+    }
 
-  // Routing decisions
-  val in0ToOut0 = io.in(0).valid && !io.sel(0)
-  val in0ToOut1 = io.in(0).valid &&  io.sel(0)
-  val in1ToOut0 = io.in(1).valid && !io.sel(1)
-  val in1ToOut1 = io.in(1).valid &&  io.sel(1)
+    grants(port)(port) := preferredRequest && prefer
+    grants(port)(other) := otherRequest && !prefer
+    out.valid := preferredRequest || otherRequest
+    out.bits := Mux(prefer, io.in(port).bits, io.in(other).bits)
+  }
 
-  // Arbitration: in0 has priority on conflicts
-  val in0GoesOut0 = in0ToOut0
-  val in1GoesOut0 = in1ToOut0 && !in0ToOut0
-  val in0GoesOut1 = in0ToOut1 && !in1ToOut1
-  val in1GoesOut1 = in1ToOut1
-
-  // out(0)
-  io.out(0).valid := in0GoesOut0 || in1GoesOut0
-  io.out(0).bits := Mux(in0GoesOut0, io.in(0).bits, io.in(1).bits)
-
-  // out(1)
-  io.out(1).valid := in0GoesOut1 || in1GoesOut1
-  io.out(1).bits := Mux(in1GoesOut1, io.in(1).bits, io.in(0).bits)
-
-  // Ready back-pressure
-  io.in(0).ready := (in0GoesOut0 && io.out(0).ready) || (in0GoesOut1 && io.out(1).ready)
-  io.in(1).ready := (in1GoesOut0 && io.out(0).ready) || (in1GoesOut1 && io.out(1).ready)
+  for (input <- 0 until 2) {
+    io.in(input).ready := (grants(0)(input) && io.out(0).ready) ||
+      (grants(1)(input) && io.out(1).ready)
+    io.blockedByConflict(input) := io.in(input).valid && !(grants(0)(input) || grants(1)(input))
+  }
 }
 
 /**
@@ -386,60 +387,40 @@ class OmegaResponseRouter(
     io.out(0).bits := io.in(0).bits
     io.in(0).ready := io.out(0).ready
   } else if (narrowControl) {
-    val first = Seq.fill(n / 2)(Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth))))
-    val cut = Seq.tabulate(n) { lane =>
-      Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
-        .suggestName(s"stage1_lane${lane}_queue")
+    val switches = Seq.fill(stageCount, n / 2) {
+      Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth), holdStalledOutput = true))
     }
+    val cuts = Seq.tabulate(stageCount - 1, n) { (stage, lane) =>
+      Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
+        .suggestName(s"stage${stage + 1}_lane${lane}_queue")
+    }
+
+    val firstBlocked = Wire(Vec(n, Bool()))
     for (i <- 0 until n) {
       val internal = if (useIdentityFriendlyInput) OmegaTopology.perfectShuffle(i, n) else i
-      first(internal / 2).io.in(internal % 2) <> io.in(i)
-      first(internal / 2).io.sel(internal % 2) := OmegaTopology.routeBit(physicalDest(i), n, 0)
-      cut(OmegaTopology.perfectShuffle(i, n)).io.enq <> first(i / 2).io.out(i % 2)
+      val first = switches.head(internal / 2)
+      first.io.in(internal % 2) <> io.in(i)
+      first.io.sel(internal % 2) := OmegaTopology.routeBit(physicalDest(i), n, 0)
+      firstBlocked(i) := first.io.blockedByConflict(internal % 2)
     }
-    // The registered SID supplies the remaining route bits. Only the final
-    // origin selects the payload across the last two switch levels.
-    val origins = Seq.fill(stageCount + 1)(Wire(Vec(n, UInt(n.W))))
-    val heads = cut.map(_.io.deq)
-    origins.head.foreach(_ := 0.U)
-    for (i <- 0 until n) {
-      origins(1)(i) := Mux(heads(i).valid, (BigInt(1) << i).U, 0.U)
-    }
-    val cutDest = heads.map(head => destinationLaneOf(head.bits.sourceId))
-    for (stage <- 1 until stageCount) {
-      val bottom = VecInit(cutDest.map(OmegaTopology.routeBit(_, n, stage))).asUInt
-      for (pair <- 0 until n by 2; port <- 0 until 2) {
-        val direction = if (port == 1) bottom else ~bottom
-        val preferred = origins(stage)(pair + port) & direction
-        val other = origins(stage)(pair + 1 - port) & direction
-        val output = pair + port
-        val next = if (stage == stageCount - 1) output else OmegaTopology.perfectShuffle(output, n)
-        origins(stage + 1)(next) := Mux(preferred.orR, preferred, other)
+    io.blockedByOmega := firstBlocked.asUInt
+    for (stage <- 0 until stageCount) {
+      val outputs = switches(stage).flatMap(_.io.out)
+      for (i <- 0 until n) {
+        if (stage > 0) {
+          val head = cuts(stage - 1)(i).io.deq
+          switches(stage)(i / 2).io.in(i % 2) <> head
+          switches(stage)(i / 2).io.sel(i % 2) := routeBit(head.bits.sourceId, stage)
+        }
+        if (stage < stageCount - 1) {
+          cuts(stage)(OmegaTopology.perfectShuffle(i, n)).io.enq <> outputs(i)
+        } else {
+          io.out(i) <> outputs(i)
+        }
       }
+      val inputs = if (stage == 0) io.in.toSeq else cuts(stage - 1).map(_.io.deq)
+      assert(PopCount(inputs.map(_.fire)) === PopCount(outputs.map(_.fire)))
     }
-    // Measure the actual first-stage conflicts at the external queue heads.
-    io.blockedByOmega := VecInit((0 until n).map { i =>
-      val lane = if (useIdentityFriendlyInput) OmegaTopology.perfectShuffle(i, n) else i
-      val switch = first(lane / 2)
-      val port = lane % 2
-      switch.io.in(port).valid && switch.io.in(1 - port).valid &&
-        switch.io.sel(port) === switch.io.sel(1 - port) && switch.io.sel(port) =/= port.U
-    }).asUInt
-    val accepted = io.out.zip(origins.last).map { case (out, origin) => Mux(out.ready, origin, 0.U) }.reduce(_ | _)
-    for (i <- 0 until n) heads(i).ready := accepted(i)
-    for ((out, origin) <- io.out.zip(origins.last)) {
-      val select = origin.asBools
-      out.valid := origin.orR
-      out.bits.sourceId := Mux1H(select, heads.map(_.bits.sourceId))
-      out.bits.coherent := Mux1H(select, heads.map(_.bits.coherent))
-      out.bits.data := Cat((0 until dataWidth by 64).reverse.map { low =>
-        val high = (low + 63) min (dataWidth - 1)
-        Mux1H(select, heads.map(_.bits.data(high, low)))
-      })
-      assert(PopCount(origin) <= 1.U)
-    }
-    assert(PopCount(io.in.map(_.fire)) === PopCount(cut.map(_.io.enq.fire)))
-    assert(PopCount(heads.map(_.fire)) === PopCount(io.out.map(_.fire)))
   } else {
     val fabric = Seq.fill(stageCount + 1)(Wire(Vec(n, Decoupled(new RoutedResponse(dataWidth, sourceIdWidth)))))
 

@@ -148,14 +148,16 @@ class ResponseChannelBridge(
 
 
 
+  private val bankQueueDepth = if (fullWidthFramed && queueDepth >= 4) queueDepth - 2 else queueDepth
+
   val bankDataQueues = Option.when(hasDataPayload) {
     Seq.tabulate(bankCount) { bank =>
-      Module(new Queue(UInt(dataWidth.W), queueDepth, pipe = !FramedMemoryIssue))
+      Module(new Queue(UInt(dataWidth.W), bankQueueDepth, pipe = !FramedMemoryIssue))
         .suggestName(s"${nameContext}_bank${bank}_resp_data_queue")
     }
   }
   val bankMetaQueues = Seq.tabulate(bankCount) { bank =>
-    Module(new Queue(UInt(metaWidth.W), queueDepth, pipe = !FramedMemoryIssue))
+    Module(new Queue(UInt(metaWidth.W), bankQueueDepth, pipe = !FramedMemoryIssue))
       .suggestName(s"${nameContext}_bank${bank}_resp_meta_queue")
   }
 
@@ -180,6 +182,8 @@ class ResponseChannelBridge(
         dataQueue.io.deq.valid === metaQueue.io.deq.valid,
         s"ResponseChannelBridge bank $bank dequeue queues diverged"
       )
+      assert(dataQueue.io.enq.fire === metaQueue.io.enq.fire)
+      assert(dataQueue.io.deq.fire === metaQueue.io.deq.fire)
     }
 
     io.out(bank).valid := dataQueueOpt.map(_.io.deq.valid).getOrElse(metaQueue.io.deq.valid)
