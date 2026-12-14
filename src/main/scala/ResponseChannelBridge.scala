@@ -76,7 +76,7 @@ class ResponseChannelBridge(
     if (EnableOmegaInputQueue) {
       val queueName = s"${nameContext}_omega_input${channel}_queue"
       val queue = if (fullWidthFramed) {
-        Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth))).suggestName(queueName).io
+        Module(new MemoryHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth))).suggestName(queueName).io
       } else {
         Module(new Queue(new RoutedResponse(dataWidth, sourceIdWidth), 2,
           pipe = !FramedMemoryIssue, flow = !FramedMemoryIssue)).suggestName(queueName).io
@@ -150,47 +150,49 @@ class ResponseChannelBridge(
 
   private val bankQueueDepth = if (fullWidthFramed && queueDepth >= 4) queueDepth - 2 else queueDepth
 
-  val bankDataQueues = Option.when(hasDataPayload) {
-    Seq.tabulate(bankCount) { bank =>
-      Module(new Queue(UInt(dataWidth.W), bankQueueDepth, pipe = !FramedMemoryIssue))
-        .suggestName(s"${nameContext}_bank${bank}_resp_data_queue")
+  private def bankQueue(width: Int, name: String): QueueIO[UInt] = {
+    if (fullWidthFramed && bankQueueDepth >= 2) {
+      Module(new MemoryHeadQueue(UInt(width.W), bankQueueDepth)).suggestName(name).io
+    } else {
+      Module(new Queue(UInt(width.W), bankQueueDepth, pipe = !FramedMemoryIssue)).suggestName(name).io
     }
   }
-  val bankMetaQueues = Seq.tabulate(bankCount) { bank =>
-    Module(new Queue(UInt(metaWidth.W), bankQueueDepth, pipe = !FramedMemoryIssue))
-      .suggestName(s"${nameContext}_bank${bank}_resp_meta_queue")
+  val bankDataQueues = Option.when(hasDataPayload) {
+    Seq.tabulate(bankCount)(bank => bankQueue(dataWidth, s"${nameContext}_bank${bank}_resp_data_queue"))
   }
+  val bankMetaQueues = Seq.tabulate(bankCount)(bank =>
+    bankQueue(metaWidth, s"${nameContext}_bank${bank}_resp_meta_queue"))
 
   for (bank <- 0 until bankCount) {
     val metaQueue = bankMetaQueues(bank)
     val dataQueueOpt = bankDataQueues.map(_(bank))
 
     dataQueueOpt.foreach { dataQueue =>
-      dataQueue.io.enq.valid := false.B
-      dataQueue.io.enq.bits := 0.U
-      dataQueue.io.deq.ready := io.out(bank).ready
+      dataQueue.enq.valid := false.B
+      dataQueue.enq.bits := 0.U
+      dataQueue.deq.ready := io.out(bank).ready
     }
-    metaQueue.io.enq.valid := false.B
-    metaQueue.io.enq.bits := 0.U
+    metaQueue.enq.valid := false.B
+    metaQueue.enq.bits := 0.U
 
     dataQueueOpt.foreach { dataQueue =>
       assert(
-        dataQueue.io.enq.ready === metaQueue.io.enq.ready,
+        dataQueue.enq.ready === metaQueue.enq.ready,
         s"ResponseChannelBridge bank $bank enqueue queues diverged"
       )
       assert(
-        dataQueue.io.deq.valid === metaQueue.io.deq.valid,
+        dataQueue.deq.valid === metaQueue.deq.valid,
         s"ResponseChannelBridge bank $bank dequeue queues diverged"
       )
-      assert(dataQueue.io.enq.fire === metaQueue.io.enq.fire)
-      assert(dataQueue.io.deq.fire === metaQueue.io.deq.fire)
+      assert(dataQueue.enq.fire === metaQueue.enq.fire)
+      assert(dataQueue.deq.fire === metaQueue.deq.fire)
     }
 
-    io.out(bank).valid := dataQueueOpt.map(_.io.deq.valid).getOrElse(metaQueue.io.deq.valid)
-    io.out(bank).bits.ReseponseData := dataQueueOpt.map(_.io.deq.bits).getOrElse(0.U)
-    io.out(bank).bits.ReseponseSourceID := metaQueue.io.deq.bits(sourceIdWidth - 1, 0)
-    io.out(bank).bits.ReseponseConherent := Mux(hasDataPayload.B, metaQueue.io.deq.bits(metaWidth - 1), false.B)
-    metaQueue.io.deq.ready := io.out(bank).ready
+    io.out(bank).valid := dataQueueOpt.map(_.deq.valid).getOrElse(metaQueue.deq.valid)
+    io.out(bank).bits.ReseponseData := dataQueueOpt.map(_.deq.bits).getOrElse(0.U)
+    io.out(bank).bits.ReseponseSourceID := metaQueue.deq.bits(sourceIdWidth - 1, 0)
+    io.out(bank).bits.ReseponseConherent := Mux(hasDataPayload.B, metaQueue.deq.bits(metaWidth - 1), false.B)
+    metaQueue.deq.ready := io.out(bank).ready
 
     when(io.out(bank).fire) {
       log(cf"bank[$bank] dequeue sourceId=0x${io.out(bank).bits.ReseponseSourceID}%x")
@@ -206,8 +208,8 @@ class ResponseChannelBridge(
     groupedResp.ready := MuxCase(
       false.B,
       groupBanks.map { bank =>
-        val dataReady = bankDataQueues.map(_(bank).io.enq.ready).getOrElse(true.B)
-        val metaReady = bankMetaQueues(bank).io.enq.ready
+        val dataReady = bankDataQueues.map(_(bank).enq.ready).getOrElse(true.B)
+        val metaReady = bankMetaQueues(bank).enq.ready
         if (hasDataPayload) {
           assert(
             dataReady === metaReady,
@@ -230,14 +232,14 @@ class ResponseChannelBridge(
     for (bank <- groupBanks) {
       val enqueue = groupedResp.valid && (fullWidthFramed.B || targetBank === bank.U)
       bankDataQueues.foreach { queues =>
-        queues(bank).io.enq.valid := enqueue
-        queues(bank).io.enq.bits := groupedResp.bits.data
+        queues(bank).enq.valid := enqueue
+        queues(bank).enq.bits := groupedResp.bits.data
       }
-      bankMetaQueues(bank).io.enq.valid := enqueue
-      bankMetaQueues(bank).io.enq.bits :=
+      bankMetaQueues(bank).enq.valid := enqueue
+      bankMetaQueues(bank).enq.bits :=
         Mux(hasDataPayload.B, Cat(groupedResp.bits.coherent, groupedResp.bits.sourceId), groupedResp.bits.sourceId)
 
-      when(bankMetaQueues(bank).io.enq.fire) {
+      when(bankMetaQueues(bank).enq.fire) {
         log(cf"group[$group] enqueue bank[$bank] sourceId=0x${groupedResp.bits.sourceId}%x")
       }
     }

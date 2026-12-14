@@ -13,39 +13,49 @@ class RoutedResponse(val dataWidth: Int, val sourceIdWidth: Int) extends Bundle 
   val coherent = Bool()
 }
 
-/** Two entries with the non-flowing, non-pipelined Queue handshake. */
-private[cute] class ResponseHeadQueue(gen: RoutedResponse) extends Module {
-  val io = IO(new QueueIO(gen, 2))
-  // In the full-width fabric each route bit is a literal SID bit. Keeping it
-  // in the fixed head/spill word keeps route, metadata, and data in sync.
+/** Fixed head with the non-flowing, non-pipelined Queue handshake. */
+private[cute] class MemoryHeadQueue[T <: Data](gen: T, entries: Int = 2) extends Module {
+  require(entries >= 2)
+  val io = IO(new QueueIO(gen, entries))
   val head = Reg(chiselTypeOf(io.enq.bits))
-  val spill = Reg(chiselTypeOf(io.enq.bits))
   val headValid = RegInit(false.B)
-  val spillValid = RegInit(false.B)
 
-  io.enq.ready := !spillValid
   io.deq.valid := headValid
   io.deq.bits := head
-  io.count := Cat(spillValid, headValid && !spillValid)
 
   val push = io.enq.fire
   val pop = io.deq.fire
   val holdHead = headValid && !pop
-  val promote = spillValid && pop
-  val writeHead = push && !holdHead
-  val writeSpill = push && holdHead
+  val tail = if (entries == 2) {
+    val spill = Reg(chiselTypeOf(io.enq.bits))
+    val spillValid = RegInit(false.B)
+    val port = Wire(Decoupled(chiselTypeOf(io.enq.bits)))
+    port.valid := spillValid
+    port.bits := spill
+    io.enq.ready := !spillValid
+    io.count := Cat(spillValid, headValid && !spillValid)
 
-  when(promote || writeHead) {
-    head := Mux(promote, spill, io.enq.bits)
+    val writeSpill = push && holdHead
+    when(writeSpill) { spill := io.enq.bits }
+    spillValid := (spillValid && !port.fire) || writeSpill
+    port
+  } else {
+    val queue = Module(new Queue(gen, entries - 1))
+    io.enq.ready := queue.io.enq.ready
+    io.count := queue.io.count +& headValid.asUInt
+    queue.io.enq.valid := io.enq.valid && (holdHead || queue.io.deq.valid)
+    queue.io.enq.bits := io.enq.bits
+    queue.io.deq
   }
-  when(writeSpill) {
-    spill := io.enq.bits
-  }
-  headValid := holdHead || spillValid || writeHead
-  spillValid := (spillValid && !pop) || writeSpill
 
-  assert(!spillValid || headValid)
-  assert(!(promote && writeHead))
+  tail.ready := pop
+  val writeHead = push && !holdHead && !tail.valid
+  when(tail.fire || writeHead) {
+    head := Mux(tail.valid, tail.bits, io.enq.bits)
+  }
+  headValid := holdHead || tail.valid || writeHead
+  assert(!tail.valid || headValid)
+  assert(!(tail.fire && writeHead))
 }
 
 class OmegaRouteToken(val laneCount: Int) extends Bundle {
@@ -391,7 +401,7 @@ class OmegaResponseRouter(
       Module(new OmegaSwitch(new RoutedResponse(dataWidth, sourceIdWidth), holdStalledOutput = true))
     }
     val cuts = Seq.tabulate(stageCount - 1, n) { (stage, lane) =>
-      Module(new ResponseHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
+      Module(new MemoryHeadQueue(new RoutedResponse(dataWidth, sourceIdWidth)))
         .suggestName(s"stage${stage + 1}_lane${lane}_queue")
     }
 
