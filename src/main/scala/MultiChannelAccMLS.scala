@@ -134,16 +134,16 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
 
 
     val ConfigInfo = io.ConfigInfo
-    val CurrentLoadMatrixRegId = RegInit(0.U(AccMatrixRegIdWidth.W))
-    val CurrentStoreMatrixRegId = RegInit(0.U(AccMatrixRegIdWidth.W))
+    val CurrentLoadMatrixRegId = Reg(UInt(AccMatrixRegIdWidth.W))
+    val CurrentStoreMatrixRegId = Reg(UInt(AccMatrixRegIdWidth.W))
     io.LoadMatrixRegId := CurrentLoadMatrixRegId
     io.StoreMatrixRegId := CurrentStoreMatrixRegId
 
-    val LoadPcReg = if (EnableDifftest) Some(RegInit(0.U(64.W))) else None
-    val StorePcReg = if (EnableDifftest) Some(RegInit(0.U(64.W))) else None
+    val LoadPcReg = if (EnableDifftest) Some(Reg(UInt(64.W))) else None
+    val StorePcReg = if (EnableDifftest) Some(Reg(UInt(64.W))) else None
 
-    val LoadCoreidReg = Option.when(EnableDifftest)(RegInit(0.U(8.W)))
-    val StoreCoreidReg = Option.when(EnableDifftest)(RegInit(0.U(8.W)))
+    val LoadCoreidReg = Option.when(EnableDifftest)(Reg(UInt(8.W)))
+    val StoreCoreidReg = Option.when(EnableDifftest)(Reg(UInt(8.W)))
 
     if (EnableDifftest) {
         DifftestModule.addCppMacro("CONFIG_DIFF_AMU_C_WORDS_PER_BANK", AccMatrixRegEntryBitSize / 64)
@@ -210,10 +210,10 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
         difftestStoreFinish.pc := StorePcReg.get
     }
 
-    val LoadMatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val LoadMatrixRegTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val StoreMatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val StoreMatrixRegTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val LoadMatrixRegTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val LoadMatrixRegTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val StoreMatrixRegTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val StoreMatrixRegTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Memory-read state machine, including pipeline draining.
     val s_load_idle :: s_load_init :: s_load_working :: s_load_end :: Nil = Enum(4)
@@ -227,31 +227,31 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     val LoadTensorBlockBaseAddr = Reg(UInt(MMUAddrWidth.W))
     val StoreTensorBlockBaseAddr = Reg(UInt(MMUAddrWidth.W))
 
-    val IsLoadConherent = RegInit(true.B)
-    val IsStoreConherent = RegInit(true.B)
-    val IsLoadTranspose = RegInit(false.B)
-    val IsStoreTranspose = RegInit(false.B)
+    val IsLoadConherent = Reg(Bool())
+    val IsStoreConherent = Reg(Bool())
+    val IsLoadTranspose = Reg(Bool())
+    val IsStoreTranspose = Reg(Bool())
 
     val HasScarhpadRead = WireInit(false.B)
     val HasScarhpadWrite = WireInit(false.B)
     io.ToMatrixRegIO.LoadReadWriteRequest := Cat(0.U(1.W), Cat(HasScarhpadWrite,Cat(0.U(1.W),0.U(1.W))))
     io.ToMatrixRegIO.StoreReadWriteRequest := Cat(HasScarhpadRead, Cat(0.U(1.W),Cat(0.U(1.W),0.U(1.W))))
 
-    val ApplicationTensor_C_Stride_M = RegInit(0.U(MMUAddrWidth.W))
-    val ApplicationTensor_D_Stride_M = RegInit(0.U(MMUAddrWidth.W))
-    val HasTail = RegInit(false.B)
-    val TailByteMask = RegInit(0.U(log2Ceil(outsideDataWidthByte + 1).W))
-    val N_Beat_Count = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val ApplicationTensor_C_Stride_M = Reg(UInt(MMUAddrWidth.W))
+    val ApplicationTensor_D_Stride_M = Reg(UInt(MMUAddrWidth.W))
+    val HasTail = Reg(Bool())
+    val TailByteMask = Reg(UInt(log2Ceil(outsideDataWidthByte + 1).W))
+    val N_Beat_Count = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
-    val Is_ZeroLoad = RegInit(false.B)
-    val Is_FullLoad = RegInit(false.B)
+    val Is_ZeroLoad = Reg(Bool())
+    val Is_FullLoad = Reg(Bool())
     val Is_RepeatRowLoad = RegInit(false.B)
-    val PrefetchTaskId = Option.when(EnableMatrixPrefetch)(RegInit(0.U(MatrixPrefetchTagCodec.taskIdWidth.W)))
-    val PrefetchStream = Option.when(EnableMatrixPrefetch)(RegInit(MatrixPrefetchStream.none))
-    val StoreTraceTag = Option.when(EnableMatrixPrefetch)(RegInit(0.U(MatrixPrefetchTagCodec.width.W)))
+    val PrefetchTaskId = Option.when(EnableMatrixPrefetch)(Reg(UInt(MatrixPrefetchTagCodec.taskIdWidth.W)))
+    val PrefetchStream = Option.when(EnableMatrixPrefetch)(Reg(chiselTypeOf(MatrixPrefetchStream.none)))
+    val StoreTraceTag = Option.when(EnableMatrixPrefetch)(Reg(UInt(MatrixPrefetchTagCodec.width.W)))
 
     val C_DataWidth = RegInit(0.U(ElementDataType.DataTypeBitWidth.W))
-    val CLoadTaskStartCycle = RegInit(0.U(64.W))
+    val CLoadTaskStartCycle = Reg(UInt(64.W))
 
     io.ConfigInfo.LoadMicroTaskReady := memoryload_state === s_load_idle
     io.ConfigInfo.StoreMicroTaskReady := memorystore_state === s_store_idle
@@ -327,17 +327,17 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     // Initialize registers in s_load_init.
     // Issue and receive data in s_load_working.
     // Complete the transfer in s_load_end.
-    val TotalLoadSize = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W)) // Completed memory beats for full load, register writes for zero load.
-    val TotalRequestSize = Seq.fill(AccMatrixRegNBanks){RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))} // Total number of memory requests issued.
-    val CurrentLoaded_BlockTensor_M_Iter = Seq.fill(AccMatrixRegNBanks){RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))}
-    val CurrentLoaded_BlockTensor_N_Iter = Seq.fill(AccMatrixRegNBanks){RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))}
+    val TotalLoadSize = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W)) // Completed memory beats for full load, register writes for zero load.
+    val TotalRequestSize = Seq.fill(AccMatrixRegNBanks){Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W))} // Total number of memory requests issued.
+    val CurrentLoaded_BlockTensor_M_Iter = Seq.fill(AccMatrixRegNBanks){Reg(UInt(MatrixRegMaxTensorDimBitSize.W))}
+    val CurrentLoaded_BlockTensor_N_Iter = Seq.fill(AccMatrixRegNBanks){Reg(UInt(MatrixRegMaxTensorDimBitSize.W))}
     val CLoadTotalFired = RegInit(0.U((log2Ceil(Tensor_MN * Tensor_MN * 2).max(1)).W))
     val CLoadPerfectBatches = RegInit(0.U((log2Ceil(Tensor_MN * Tensor_MN).max(1)).W))
     val CLoadPerfectRequests = RegInit(0.U((log2Ceil(Tensor_MN * Tensor_MN * 2).max(1)).W))
     val CLoadFireVec = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
     val CLoadPerfectBatch = WireInit(false.B)
-    val CLoadRetainedValid = RegInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
-    val CLoadSeedPointer = RegInit(0.U(log2Ceil(AccMatrixRegNBanks max 2).W))
+    val CLoadRetainedValid = Reg(Vec(AccMatrixRegNBanks, Bool()))
+    val CLoadSeedPointer = Reg(UInt(log2Ceil(AccMatrixRegNBanks max 2).W))
     // The C response queues are per register bank and accept out-of-order
     // responses.  Keep an issued bitmap per lane instead of deriving progress
     // from a single head iterator.  The combinational reducer only looks at a
@@ -345,13 +345,13 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     val CScoreboardDepth = Tensor_MN * 8
     val CScoreboardIndexWidth = log2Ceil(CScoreboardDepth max 2)
     val CLoadIssued = Seq.fill(AccMatrixRegNBanks) {
-        RegInit(VecInit(Seq.fill(CScoreboardDepth)(false.B)))
+        Reg(Vec(CScoreboardDepth, Bool()))
     }
     val CLoadRetainedIndex = Seq.fill(AccMatrixRegNBanks) {
-        RegInit(0.U(CScoreboardIndexWidth.W))
+        Reg(UInt(CScoreboardIndexWidth.W))
     }
     val CLoadWindowBase = Seq.fill(AccMatrixRegNBanks) {
-        RegInit(0.U(CScoreboardIndexWidth.W))
+        Reg(UInt(CScoreboardIndexWidth.W))
     }
 
     io.perfProbe.loadTotalFired := CLoadTotalFired
@@ -362,7 +362,7 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
     // Map each in-flight source ID to its register bank and address.
     // This is a register table indexed by source ID.
 
-    val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))
+    val MaxRequestIter = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W))
 
     private val fillQueueMetaWidth = AccLoadSourceIdAddrWidth + 1
     val fillDataQueues = Seq.tabulate(AccMatrixRegNBanks) { bank =>
@@ -778,17 +778,19 @@ class MultiChannelAccMemory(implicit p: Parameters) extends CuteModule with AccS
             q.io.enq.valid := enqueue(lane)
             q.io.enq.bits := payload(lane)
             assert(!q.io.enq.valid || q.io.enq.ready)
-            val row = RegInit(lane.U(MatrixRegMaxTensorDimBitSize.W))
-            val colBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-            val issued = RegInit(0.U(countWidth.W))
+            val row = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+            val colBeat = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+            val issued = Reg(UInt(countWidth.W))
             request(lane, lane.U((log2Ceil(banks) max 1).W), q.io.deq.bits, q.io.deq.valid, row, colBeat, issued)
             q.io.deq.ready := working && memory.Request(lane).ready
             advance(q.io.deq.fire, row, colBeat, lane)
             when(init) { issued := 0.U }.elsewhen(q.io.deq.fire) { issued := issued + 1.U }
             if (!AccStorer0DirectAckCountMode) {
-                val retired = RegInit(0.U(countWidth.W))
+                val retired = Reg(UInt(countWidth.W))
                 when(init) { retired := 0.U }.elsewhen(memory.Response(lane).fire) { retired := retired + 1.U }
-                assert(retired <= issued, "Unexpected routed ACC store acknowledgement")
+                when(working) {
+                    assert(retired <= issued, "Unexpected routed ACC store acknowledgement")
+                }
             }
             // Reserve space for the synchronous read returning in this cycle.
             space(lane) := (q.io.count +& q.io.enq.valid) < 4.U
