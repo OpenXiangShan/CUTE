@@ -35,9 +35,9 @@ class LocalMMUL2BankRouteHarness(implicit p: Parameters) extends CuteModule {
 
   scheduler.io.candidates(LocalMMUSourceClass.AccLoader0) <> io.cLoad
   scheduler.io.candidates(LocalMMUSourceClass.TrLoader0) <> io.a
-  for (source <- Seq(LocalMMUSourceClass.AccStorer0, LocalMMUSourceClass.AScale,
-    LocalMMUSourceClass.TrLoader1, LocalMMUSourceClass.BScale,
-    LocalMMUSourceClass.TrStorer0); lane <- 0 until laneCount) {
+  for (source <- Seq(LocalMMUSourceClass.AccStorer0, LocalMMUSourceClass.ScaleLoader0,
+    LocalMMUSourceClass.TrLoader1, LocalMMUSourceClass.ScaleLoader1,
+    LocalMMUSourceClass.TrStorer0, LocalMMUSourceClass.ScaleStorer0); lane <- 0 until laneCount) {
     scheduler.io.candidates(source)(lane).valid := false.B
     scheduler.io.candidates(source)(lane).bits := 0.U.asTypeOf(
       scheduler.io.candidates(source)(lane).bits)
@@ -193,8 +193,8 @@ class TrMatrixStoreMmuSpec extends AnyFlatSpec with ChiselScalatestTester {
     implicit val p: Parameters = TrMatrixStoreTestParams()
     test(new LocalMMU).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
       val sources = Seq(dut.io.trLoader0Memory, dut.io.trLoader1Memory, dut.io.accLoader0Memory,
-        dut.io.accStorer0Memory, dut.io.ASLocalMMUIO, dut.io.BSLocalMMUIO,
-        dut.io.trStorer0Memory)
+        dut.io.accStorer0Memory, dut.io.scaleLoader0Memory, dut.io.scaleLoader1Memory,
+        dut.io.trStorer0Memory, dut.io.scaleStorer0Memory)
       for (source <- sources; lane <- 0 until 8) {
         val request = source.Request(lane)
         request.valid.poke(false.B)
@@ -223,7 +223,7 @@ class TrMatrixStoreMmuSpec extends AnyFlatSpec with ChiselScalatestTester {
       }
       dut.clock.step(2)
       for ((source, tag) <- sources.zipWithIndex; lane <- 0 until 8) {
-        val write = Set(3, 6).contains(tag)
+        val write = Set(3, 6, 7).contains(tag)
         val id = 17 + lane
         val request = source.Request(lane)
         request.valid.poke(true.B)

@@ -9,11 +9,12 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
     val io = IO(new Bundle{
         val trLoader0Memory = (new LocalMMUIO)
         val trLoader1Memory = (new LocalMMUIO)
-        val BSLocalMMUIO = (new LocalMMUIO)
-        val ASLocalMMUIO = (new LocalMMUIO)
+        val scaleLoader0Memory = new LocalMMUIO
+        val scaleLoader1Memory = new LocalMMUIO
         val accLoader0Memory = (new LocalMMUIO)
         val accStorer0Memory = (new LocalMMUIO)
         val trStorer0Memory = new LocalMMUIO
+        val scaleStorer0Memory = new LocalMMUIO
         val LastLevelCacheTLIO = Flipped(new MMU2TLIO)
         val perfProbe = Output(new LocalMMUPerfProbe)
     })
@@ -21,43 +22,32 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
     val logTime = RegInit(0.U(64.W))
     logTime := logTime + 1.U
 
-    // Process up to eight memory-request channels in parallel.
-    // Each physical channel handles its selected request independently.
-
-    // Route requests and responses for the TR, ACC and optional scale memory clients.
-    val abcss = Seq(io.trLoader0Memory, io.trLoader1Memory, io.accLoader0Memory, io.accStorer0Memory, io.ASLocalMMUIO, io.BSLocalMMUIO, io.trStorer0Memory)
-
-    // Initialize all channels to false.B
-    for (mmuio <- abcss; i <- 0 until TrMatrixRegNBanks) {
-        mmuio.Request(i).ready := false.B
-        mmuio.Response(i).valid := false.B
-        mmuio.Response(i).bits := 0.U.asTypeOf(mmuio.Response(i).bits)
-        mmuio.ConherentRequsetSourceID.valid := false.B
-        mmuio.ConherentRequsetSourceID.bits := 0.U
-        mmuio.nonConherentRequsetSourceID.valid := false.B
-        mmuio.nonConherentRequsetSourceID.bits := 0.U
+    // Scheduler indices and the low three source-ID bits use different orders.
+    private val SourceTagWidth = 3
+    private case class Source(
+        port: LocalMMUIO,
+        tag: UInt,
+        route: ResponseChannelHelper.LoaderRouteDescriptor,
+        write: Boolean = false,
+        isAcc: Boolean = false,
+        isA: Boolean = false
+    )
+    private val TrStore0Tag = 6.U(SourceTagWidth.W)
+    private val ScaleStore0Tag = 7.U(SourceTagWidth.W)
+    private val sources = {
+        import LocalMMUSourceClass._
+        val byClass = Map(
+            AccLoader0   -> Source(io.accLoader0Memory,   2.U(SourceTagWidth.W), AccLoader0RouteDescriptor, isAcc = true),
+            AccStorer0   -> Source(io.accStorer0Memory,   3.U(SourceTagWidth.W), AccStorer0RouteDescriptor, write = true, isAcc = true),
+            TrLoader0    -> Source(io.trLoader0Memory,    0.U(SourceTagWidth.W), TrLoader0RouteDescriptor, isA = true),
+            ScaleLoader0 -> Source(io.scaleLoader0Memory, 4.U(SourceTagWidth.W), TrLoader0RouteDescriptor),
+            TrLoader1    -> Source(io.trLoader1Memory,    1.U(SourceTagWidth.W), TrLoader1RouteDescriptor),
+            ScaleLoader1 -> Source(io.scaleLoader1Memory, 5.U(SourceTagWidth.W), TrLoader1RouteDescriptor),
+            TrStorer0    -> Source(io.trStorer0Memory,    TrStore0Tag,          TrLoader0RouteDescriptor, write = true, isA = true),
+            ScaleStorer0 -> Source(io.scaleStorer0Memory, ScaleStore0Tag,       TrLoader0RouteDescriptor, write = true)
+        )
+        Seq.tabulate(Count)(byClass)
     }
-
-    // Initialize LLC IO
-    for (i <- 0 until TrMatrixRegNBanks) {
-        io.LastLevelCacheTLIO.Request(i).valid := false.B
-        io.LastLevelCacheTLIO.Request(i).bits := 0.U.asTypeOf(io.LastLevelCacheTLIO.Request(i).bits)
-        // Default low; assert only for the selected memory client.
-        io.LastLevelCacheTLIO.Request(i).bits.isA := false.B
-        io.LastLevelCacheTLIO.Response(i).ready := false.B
-    }
-
-    // Low three bits identify the request source.
-    // encodedId = (origId << 3) | sourceTag
-    val SourceTagWidth = 3
-    val TrLoad0Tag  = 0.U(SourceTagWidth.W) // TR loader 0 reads.
-    val TrLoad1Tag  = 1.U(SourceTagWidth.W) // TR loader 1 reads.
-    val AccLoad0Tag  = 2.U(SourceTagWidth.W) // ACC loader 0 reads; keep this tag consistent with CUTE2YGJK.
-    val AccStore0Tag = 3.U(SourceTagWidth.W) // ACC storer 0 writes; keep this tag consistent with CUTE2YGJK.
-    val ASReadTag = 4.U(SourceTagWidth.W) // A-side scale reads use their own source tag.
-    val BSReadTag = 5.U(SourceTagWidth.W) // B-side scale reads use their own source tag.
-
-    val TrStore0Tag = 6.U(SourceTagWidth.W)
 
     def encodeSourceId(origId: UInt, tag: UInt): UInt = {
         (origId << SourceTagWidth) | tag
@@ -79,14 +69,11 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
 
     val allocatedBusy = RegInit(VecInit(Seq.fill(LLCSourceMaxNum)(false.B)))
     val allocatedTag = Reg(Vec(LLCSourceMaxNum, UInt(SourceTagWidth.W)))
-    val allocatedId = Wire(UInt(LLCSourceMaxNumBitSize.W))
-    allocatedId := 0.U
-    for (i <- 0 until LLCSourceMaxNum) {
-        when(!allocatedBusy(i)) {
-            allocatedId := i.U
-        }
-    }
-    val allocFull = allocatedBusy.reduce(_&&_)
+    // Preserve the highest-free-slot priority without a cascaded index mux.
+    val free = ~allocatedBusy.asUInt
+    val allocateOH = Reverse(PriorityEncoderOH(Reverse(free)))
+    val allocatedId = OHToUInt(allocateOH)
+    val allocFull = !free.orR
 
     val scheduler = Module(new CollisionAwareLocalMMUScheduler(
         laneCount = TrMatrixRegNBanks,
@@ -101,193 +88,87 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
         cStoreLegacy = AccStorer0UseLegacyLoader || AccStorer0DirectAckCountMode
     ))
 
-    val requestSources = Seq(
-        io.accLoader0Memory.Request,
-        io.accStorer0Memory.Request,
-        io.trLoader0Memory.Request,
-        io.ASLocalMMUIO.Request,
-        io.trLoader1Memory.Request,
-        io.BSLocalMMUIO.Request,
-        io.trStorer0Memory.Request
-    )
-    val sourceTags = Seq(AccLoad0Tag, AccStore0Tag, TrLoad0Tag, ASReadTag, TrLoad1Tag, BSReadTag, TrStore0Tag)
-    val routeDescriptors = Seq(
-        AccLoader0RouteDescriptor,
-        AccStorer0RouteDescriptor,
-        TrLoader0RouteDescriptor,
-        TrLoader0RouteDescriptor,
-        TrLoader1RouteDescriptor,
-        TrLoader1RouteDescriptor,
-        TrLoader0RouteDescriptor
-    )
-    val sourceIsWrite = Seq(false, true, false, false, false, false, true)
-    val sourceIsAcc = Seq(true, true, false, false, false, false, false)
-    val sourceIsA = Seq(false, false, true, false, false, false, true)
-
     // The combinational scheduler consumes this ID on the same fire as the loader.
     // No unaccepted request retains an earlier allocation across backpressure.
-    for (mmuio <- abcss) {
+    for (source <- sources) {
+        val mmuio = source.port
         mmuio.ConherentRequsetSourceID.valid := !allocFull
         mmuio.ConherentRequsetSourceID.bits := allocatedId
         mmuio.nonConherentRequsetSourceID := io.LastLevelCacheTLIO.nonConherentRequsetSourceID
     }
 
-    for (source <- 0 until LocalMMUSourceClass.Count; i <- 0 until TrMatrixRegNBanks) {
-        val req = requestSources(source)(i)
-        val candidate = scheduler.io.candidates(source)(i)
+    for ((source, index) <- sources.zipWithIndex; i <- 0 until TrMatrixRegNBanks) {
+        val req = source.port.Request(i)
+        val candidate = scheduler.io.candidates(index)(i)
         val useAllocatedId = req.bits.UseAllocatedSourceID
         val effectiveOrigId = Mux(
             useAllocatedId,
             markAllocatedOrigId(allocatedId),
             req.bits.RequestSourceID
         )
-        val legalType = req.bits.RequestType_isWrite === sourceIsWrite(source).B
+        val legalType = req.bits.RequestType_isWrite === source.write.B
 
         candidate.valid := req.valid && legalType && (!useAllocatedId || !allocFull)
         candidate.bits.request := req.bits
-        if (!sourceIsWrite(source)) {
+        if (!source.write) {
             candidate.bits.request.MatrixTraceTag.foreach(_ := 0.U)
         }
-        candidate.bits.request.MatrixIsAcc := sourceIsAcc(source).B
-        candidate.bits.request.isA := sourceIsA(source).B
-        candidate.bits.request.RequestSourceID := encodeSourceId(effectiveOrigId, sourceTags(source))
+        candidate.bits.request.MatrixIsAcc := source.isAcc.B
+        candidate.bits.request.isA := source.isA.B
+        candidate.bits.request.RequestSourceID := encodeSourceId(effectiveOrigId, source.tag)
         candidate.bits.physicalInput := IdealL2Banking.bankOf(req.bits.RequestAddr, L2NBanks)
-        candidate.bits.returnBank := routeDescriptors(source).extractBankId(effectiveOrigId)
+        candidate.bits.returnBank := source.route.extractBankId(effectiveOrigId)
         req.ready := candidate.ready
 
         when(candidate.valid) {
             assert(candidate.bits.physicalInput < L2NBanks.U,
                 cf"LocalMMU request lane $i selected invalid L2 bank ${candidate.bits.physicalInput}")
         }
-
-        when(candidate.fire && useAllocatedId) {
-            allocatedBusy(allocatedId) := true.B
-            allocatedTag(allocatedId) := sourceTags(source)
-        }
     }
 
     for (i <- 0 until TrMatrixRegNBanks) {
-        scheduler.io.llc(i).ready := io.LastLevelCacheTLIO.Request(i).ready
-        io.LastLevelCacheTLIO.Request(i).valid := scheduler.io.llc(i).valid
-        io.LastLevelCacheTLIO.Request(i).bits := scheduler.io.llc(i).bits
-
-
+        io.LastLevelCacheTLIO.Request(i) <> scheduler.io.llc(i)
     }
 
-    // Route parallel responses using the low source-tag bits of encodedId.
-    for (i <- 0 until TrMatrixRegNBanks) {
-        val llc_response = io.LastLevelCacheTLIO.Response(i)
-        val a_mmu_response = io.trLoader0Memory.Response(i)
-        val b_mmu_response = io.trLoader1Memory.Response(i)
-        val c_mmu_response = io.accLoader0Memory.Response(i)
-        val c_store_mmu_response = io.accStorer0Memory.Response(i)
-        val as_mmu_response = io.ASLocalMMUIO.Response(i)
-        val bs_mmu_response = io.BSLocalMMUIO.Response(i)
+    // A single allocation port supplies all candidates. A tag is recorded
+    // only for the accepted request that consumed the ID.
+    val allocate = sources.map(_.port.Request.map(r => r.fire && r.bits.UseAllocatedSourceID).reduce(_ || _))
+    assert(PopCount(allocate) <= 1.U, "only one allocated source ID is available each cycle")
+    val allocateTag = Mux1H(allocate, sources.map(_.tag))
 
-        val encodedId = llc_response.bits.ReseponseSourceID
-        val tag = encodedId(SourceTagWidth - 1, 0)
-        val origId = Wire(UInt(64.W))
-        origId := encodedId >> SourceTagWidth
-        val loaderSourceId = Wire(UInt(64.W))
-        loaderSourceId := restoreLoaderSourceId(origId)
-        val data = llc_response.bits.ReseponseData
-
-        // Default ready low; override it for the selected response destination.
-        llc_response.ready := false.B
-
-        // Response tags identify physical FUs, independently of the A/B opcode.
-        when(llc_response.valid) {
-            when(tag === TrLoad0Tag) {
-                a_mmu_response.valid := true.B
-                a_mmu_response.bits := llc_response.bits
-                a_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := a_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === TrLoad1Tag) {
-                b_mmu_response.valid := true.B
-                b_mmu_response.bits := llc_response.bits
-                b_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := b_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === ASReadTag) {
-                as_mmu_response.valid := true.B
-                as_mmu_response.bits := llc_response.bits
-                as_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := as_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === BSReadTag) {
-                bs_mmu_response.valid := true.B
-                bs_mmu_response.bits := llc_response.bits
-                bs_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := bs_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === AccLoad0Tag) {
-                c_mmu_response.valid := true.B
-                c_mmu_response.bits := llc_response.bits
-                c_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := c_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === AccStore0Tag) {
-                c_store_mmu_response.valid := true.B
-                c_store_mmu_response.bits := llc_response.bits
-                // Store acknowledgements carry no data. The shared response data
-                // bus may change while an ACK is stalled, so do not forward it
-                // into the response bridge's queued payload or stability checks.
-                c_store_mmu_response.bits.ReseponseData := 0.U
-                c_store_mmu_response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := c_store_mmu_response.ready
-                when(llc_response.fire) {
-                    val allocIdx = origId(LLCSourceMaxNumBitSize - 1, 0)
-                    when(isAllocatedOrigId(origId) && allocatedBusy(allocIdx) && allocatedTag(allocIdx) === tag) {
-                        allocatedBusy(allocIdx) := false.B
-                    }
-                }
-            }.elsewhen(tag === TrStore0Tag) {
-                val response = io.trStorer0Memory.Response(i)
-                response.valid := true.B
-                response.bits := llc_response.bits
-                response.bits.ReseponseData := 0.U
-                response.bits.ReseponseSourceID := loaderSourceId
-                llc_response.ready := response.ready
-            }.otherwise{
-                assert(false.B, cf"Unsupported tag ${tag} in LLC response routing")
+    // Decode ownership in parallel with the payload. The shared return bus is
+    // meaningful only to the selected FU, and store ACKs never carry data.
+    val returns = io.LastLevelCacheTLIO.Response.zipWithIndex.map { case (resp, i) =>
+        val id = resp.bits.ReseponseSourceID
+        val tag = id(SourceTagWidth - 1, 0)
+        val origId = id >> SourceTagWidth
+        val loaderId = restoreLoaderSourceId(origId)
+        val selected = sources.map { source =>
+            val out = source.port.Response(i)
+            val hit = tag === source.tag
+            out.valid := resp.valid && hit
+            out.bits := resp.bits
+            out.bits.ReseponseSourceID := loaderId
+            if (source.write) {
+                out.bits.ReseponseData := 0.U
             }
+            hit -> out.ready
         }
-
-        Seq(
-          ("A", a_mmu_response),
-          ("B", b_mmu_response),
-          ("AS", as_mmu_response),
-          ("BS", bs_mmu_response),
-          ("CLoad", c_mmu_response),
-          ("CStore", c_store_mmu_response)
-        ).foreach { case (targetName, resp) =>
-
+        resp.ready := resp.valid && Mux1H(selected)
+        val allocated = resp.fire && isAllocatedOrigId(origId) && tag =/= TrStore0Tag && tag =/= ScaleStore0Tag
+        (allocated, origId(LLCSourceMaxNumBitSize - 1, 0), tag)
+    }
+    // Compare each returned ID with each slot directly. Multiple ports can
+    // retire in the same cycle without a dynamic read of the whole tag table.
+    for (slot <- 0 until LLCSourceMaxNum) {
+        val retire = returns.map { case (valid, index, tag) =>
+            valid && index === slot.U && allocatedTag(slot) === tag
+        }.reduce(_ || _)
+        when (allocateOH(slot) && allocate.reduce(_ || _)) {
+            allocatedBusy(slot) := true.B
+            allocatedTag(slot) := allocateTag
+        }.elsewhen (retire) {
+            allocatedBusy(slot) := false.B
         }
     }
 
@@ -326,6 +207,6 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
     XSPerfAccumulate("CUTE_MMU_B_wr_request", countRequestFire(io.trLoader1Memory.Request, req => req.bits.RequestType_isWrite))
     XSPerfAccumulate("CUTE_MMU_CLoad_request", countAllRequestFire(io.accLoader0Memory.Request))
     XSPerfAccumulate("CUTE_MMU_CStore_request", countAllRequestFire(io.accStorer0Memory.Request))
-    XSPerfAccumulate("CUTE_MMU_AS_rd_request", countRequestFire(io.ASLocalMMUIO.Request, req => !req.bits.RequestType_isWrite))
-    XSPerfAccumulate("CUTE_MMU_BS_rd_request", countRequestFire(io.BSLocalMMUIO.Request, req => !req.bits.RequestType_isWrite))
+    XSPerfAccumulate("CUTE_MMU_AS_rd_request", countRequestFire(io.scaleLoader0Memory.Request, req => !req.bits.RequestType_isWrite))
+    XSPerfAccumulate("CUTE_MMU_BS_rd_request", countRequestFire(io.scaleLoader1Memory.Request, req => !req.bits.RequestType_isWrite))
 }

@@ -63,6 +63,26 @@ private[cute] class TrLinePosition(rows: Int, rowBytes: Int) extends Bundle {
   * order. The same permutation is used for both scatter and gather.
   */
 private[cute] object TrXorExchange {
+    // A memory line arrives late from the response arbiter or SRAM. Decode
+    // two control bits together so a 64-byte line crosses two mux levels.
+    def line(in: Seq[UInt], code: UInt): Seq[UInt] = {
+        val bits = log2Ceil(in.length)
+        (0 until bits by 2).foldLeft(in) { (stage, low) =>
+            val high = (low + 1) min (bits - 1)
+            val select = UIntToOH(code(high, low))
+            stage.indices.map { i =>
+                Mux1H(select, select.asBools.indices.map(j => stage(i ^ (j << low))))
+            }
+        }
+    }
+
+    // Decode all selected XOR bits in parallel for narrow masks and the
+    // first stage of a single-lane store. Higher index bits pass through.
+    def direct(in: Seq[UInt], code: UInt): Seq[UInt] = {
+        val select = UIntToOH(code)
+        in.indices.map(i => Mux1H(select, select.asBools.indices.map(j => in(i ^ j))))
+    }
+
     // Each stage exchanges pairs. All outputs share the same select bit.
     def apply(in: Seq[UInt], code: UInt): Seq[UInt] =
         (0 until log2Ceil(in.length)).foldLeft(in) { (stage, bit) =>
@@ -81,8 +101,12 @@ private[cute] class TrLineRoute(layout: TrXorLayout, position: TrLinePosition) {
     // consecutive chunks, so the exchange changes only the chunk-group index.
     private val chunksPerBeat = layout.chunksPerBeat
     private val chunkBits = log2Ceil(chunksPerBeat)
-    private val code = oriented(origin(chunkBits - 1, 0)) {
-        TrElementWidth.select(position.sew)(e => (Reverse(origin) << log2Ceil(e / 4))(chunkBits - 1, 0))
+    // On a beat boundary the varying bits of the starting coordinate
+    // are zero. Only the orthogonal coordinate contributes to the exchange.
+    private val rowCode = layout.bank(position.row, 0.U)
+    private val columnCode = Reverse(layout.bank(0.U(4.W), position.column))
+    val code = oriented(rowCode(chunkBits - 1, 0)) {
+        TrElementWidth.select(position.sew)(e => (columnCode << log2Ceil(e / 4))(chunkBits - 1, 0))
     }
 
     def address(bank: Int): ValidIO[UInt] = {
@@ -92,7 +116,9 @@ private[cute] class TrLineRoute(layout: TrXorLayout, position: TrLinePosition) {
         request.valid := Mux(transpose,
             TrElementWidth.select(position.sew)(e => vertical < (layout.beatBytes / e).U),
             index < chunksPerBeat.U)
-        val row = Mux(transpose, position.row +& (vertical << 3), position.row)
+        // A transposed beat starts on a whole beat of rows. For a selected
+        // bank the varying row bits are disjoint from the beat base.
+        val row = position.row | Mux(transpose, vertical << 3, 0.U)
         request.bits := layout.address(row, position.column)
         request
     }
@@ -100,7 +126,10 @@ private[cute] class TrLineRoute(layout: TrXorLayout, position: TrLinePosition) {
     // Expand only at the destination. A single writer may leave unmasked
     // data unspecified; parallel writers must zero unowned positions before OR.
     def scatter(line: UInt, unitBits: Int, gate: Boolean = true, responseLane: Option[Int] = None): Vec[UInt] = {
-        val chunks = TrXorExchange(line.asTypeOf(Vec(chunksPerBeat, UInt((8 * unitBits).W))).toSeq, code)
+        val source = line.asTypeOf(Vec(chunksPerBeat, UInt((8 * unitBits).W))).toSeq
+        val chunks = if (responseLane.nonEmpty) TrXorExchange(source, code)
+        else if (unitBits == 1) TrXorExchange.direct(source, code)
+        else TrXorExchange.line(source, code)
         def place(hit: Bool, value: UInt): UInt = if (gate) Mux(hit, value, 0.U) else value
         VecInit((0 until layout.banks).map { bank =>
             val horizontal = Cat((0 until 8).reverse.map(r =>
@@ -118,34 +147,40 @@ private[cute] class TrLineRoute(layout: TrXorLayout, position: TrLinePosition) {
         })
     }
 
-    def gather(bankWords: Vec[UInt]): UInt = {
-        // Extract the active subword locally, before exchanging any data.
-        def compact(n: Int, vertical: Boolean): Seq[UInt] = {
+    def gatherChunks(bankWords: Vec[UInt]): Seq[UInt] = {
+        // Select row/column, bank group and format in parallel. Each format
+        // contributes the same number of candidate words per output chunk.
+        val words = bankWords.map(_.asTypeOf(Vec(8, UInt(32.W))))
+        def fragments(n: Int, vertical: Boolean, enabled: Bool): Seq[Seq[(Bool, UInt)]] = {
             val groups = chunksPerBeat / n
-            val mask = if (vertical) reversed(groups - 1) else chunksPerBeat - 1
-            // reversed(groups-1) maps a run of low bits to a run of high bits.
-            val fragments = (0 until groups).map { i =>
-                val slot = if (vertical) reversed(i) else i
-                val choices = (0 until layout.banks).filter(b => (b & mask) == slot).map { bank =>
-                    val word = bankWords(bank).asTypeOf(Vec(8, UInt(32.W)))
-                    val piece = if (!vertical) word(position.row(2, 0))
-                    else Cat((0 until 8).reverse.map { row =>
-                        if (n == 8) word(row)
-                        else word(row).asTypeOf(Vec(8 / n, UInt((4 * n).W)))(position.column(2, log2Ceil(n)))
-                    })
-                    ((origin & ((layout.banks - 1) ^ mask).U) === (bank & ~mask).U) -> piece
+            val mask = if (vertical) reversed(groups - 1) else groups - 1
+            val fixed = (layout.banks - 1) ^ mask
+            val offset = if (vertical) position.column(2, 0) & (8 - n).U else position.row(2, 0)
+            (0 until groups).flatMap { group =>
+                val slot = if (vertical) reversed(group) else group
+                val choices = for {
+                    bank <- words.indices if (bank & mask) == slot
+                    off <- 0 until 8 by n
+                } yield {
+                    val hit = enabled && (origin & fixed.U) === (bank & fixed).U && offset === off.U
+                    val data = if (vertical) Cat(words(bank).reverse.map(_(4 * (off + n) - 1, 4 * off)))
+                        else words(bank)(off)
+                    hit -> data.asTypeOf(Vec(n, UInt(32.W)))
                 }
-                if (choices.length == 1) choices.head._2 else Mux1H(choices)
+                (0 until n).map(i => choices.map { case (hit, data) => hit -> data(i) })
             }
-            fragments.flatMap(v => v.asTypeOf(Vec(n, UInt(32.W))).toSeq)
         }
-        val horizontal = compact(1, false)
-        val vertical = TrElementWidth.formats.map { case (fmt, e) => (position.sew === fmt, compact(e / 4, true)) }
-        val chunks = horizontal.indices.map(i => oriented(horizontal(i))(Mux1H(vertical.map {
-            case (hit, pieces) => hit -> pieces(i)
-        })))
-        Cat(TrXorExchange(chunks, code).reverse)
+        val horizontal = fragments(1, vertical = false, enabled = !transpose)
+        val vertical = TrElementWidth.formats.map { case (fmt, e) =>
+            fragments(e / 4, vertical = true, enabled = transpose && position.sew === fmt)
+        }
+        horizontal.indices.map { i =>
+            Mux1H(horizontal(i) ++ vertical.flatMap(_(i)))
+        }
     }
+
+    def gather(bankWords: Vec[UInt]): UInt =
+        Cat(TrXorExchange.line(gatherChunks(bankWords), code).reverse)
 }
 
 private[cute] class TrLineWrite(rows: Int, rowBytes: Int, beatBytes: Int = 64) extends Bundle {
@@ -253,12 +288,8 @@ private[cute] class TrLineReadRouter(rows: Int, rowBytes: Int, m: Int, d: Int, l
     })
     val returning = RegNext(io.request.fire, false.B)
     val positions = RegEnable(io.request.bits, io.request.fire)
-    val results = Module(new Queue(chiselTypeOf(io.response.bits), 2, pipe = true, flow = true))
-    io.response <> results.io.deq
-    results.io.enq.valid := returning
-    val reserved = results.io.count +& returning
-    io.request.ready := io.enable && (reserved < 2.U || io.response.fire)
-    assert(!returning || results.io.enq.ready, "TR store result must have a reserved complete-line slot")
+    val count = Wire(UInt(2.W))
+    io.request.ready := io.enable && (count +& returning) < 2.U
 
     val addresses = io.request.bits.map { lane =>
         val route = new TrLineRoute(layout, lane.bits)
@@ -275,30 +306,69 @@ private[cute] class TrLineReadRouter(rows: Int, rowBytes: Int, m: Int, d: Int, l
             }
         }
     }
-    if (lanes == 8 && layout.banks == layout.chunksPerBeat) {
-        // A TS group has one beat and eight consecutive, aligned memory rows.
-        // Undo the group origin XOR once. Every format below is then fixed wiring.
-        val first = positions.head.bits
-        val words = TrXorExchange(io.words.toSeq, layout.bank(first.row, first.column))
-        val slices = words.map(_.asTypeOf(Vec(64, UInt(4.W))))
-        for ((lane, i) <- results.io.enq.bits.zipWithIndex) {
-            lane.valid := positions(i).valid
-            val horizontal = Cat((0 until layout.chunksPerBeat).reverse.map(b => words(b)(32 * i + 31, 32 * i)))
-            val vertical = TrElementWidth.select(first.sew) { e =>
-                val n = e / 4
-                Cat((0 until beatBytes * 2).reverse.map { k =>
-                    val row = k / n
-                    val col = i * n + k % n
-                    val bank = (Integer.reverse(row / 8) >>> (32 - log2Ceil(layout.banks))) ^ (col / 8)
-                    slices(bank)((row % 8) * 8 + col % 8)
-                })
-            }
-            lane.bits := Mux(first.transpose, vertical, horizontal)
-        }
+    if (lanes == 1) {
+        // Resolve the low XOR in one selection. Queue the remaining swap
+        // bit with its data so replay and the final XOR share one mux.
+        val route = new TrLineRoute(layout, positions.head.bits)
+        val chunks = route.gatherChunks(io.words)
+        val half = chunks.length / 2
+        val partial = TrXorExchange.direct(chunks, route.code(log2Ceil(half) - 1, 0))
+        val swap = route.code(log2Ceil(half))
+        val saved = Module(new Queue(new Bundle {
+            val active = Bool()
+            val swapHalves = Bool()
+            val data = Vec(layout.chunksPerBeat, UInt(32.W))
+        }, 2))
+        val head = saved.io.deq
+        count := saved.io.count
+        // The reserved slot absorbs one in-flight return during a stall.
+        saved.io.enq.valid := returning && (head.valid || !io.response.ready)
+        saved.io.enq.bits.active := positions.head.valid
+        saved.io.enq.bits.swapHalves := swap
+        saved.io.enq.bits.data := VecInit(partial)
+        assert(!returning || saved.io.enq.ready, "TR store return needs a reserved slot")
+        head.ready := io.response.ready
+        io.response.valid := returning || head.valid
+        io.response.bits.head.valid := Mux(head.valid, head.bits.active, positions.head.valid)
+        io.response.bits.head.bits := Cat(chunks.indices.reverse.map { i =>
+            Mux1H(Seq(
+                (!head.valid && !swap) -> partial(i),
+                (!head.valid && swap) -> partial(i ^ half),
+                (head.valid && !head.bits.swapHalves) -> head.bits.data(i),
+                (head.valid && head.bits.swapHalves) -> head.bits.data(i ^ half)))
+        })
     } else {
-        for ((lane, pos) <- results.io.enq.bits.zip(positions)) {
-            lane.valid := pos.valid
-            lane.bits := new TrLineRoute(layout, pos.bits).gather(io.words)
+        val results = Module(new Queue(chiselTypeOf(io.response.bits), 2, pipe = true, flow = true))
+        io.response <> results.io.deq
+        results.io.enq.valid := returning
+        count := results.io.count
+        assert(!returning || results.io.enq.ready, "TR store return needs a reserved slot")
+
+        if (lanes == 8 && layout.banks == layout.chunksPerBeat) {
+            // A TS group has one beat and eight consecutive, aligned memory rows.
+            // Undo the group origin XOR once. Every format below is then fixed wiring.
+            val first = positions.head.bits
+            val words = TrXorExchange(io.words.toSeq, layout.bank(first.row, first.column))
+            val slices = words.map(_.asTypeOf(Vec(64, UInt(4.W))))
+            for ((lane, i) <- results.io.enq.bits.zipWithIndex) {
+                lane.valid := positions(i).valid
+                val horizontal = Cat((0 until layout.chunksPerBeat).reverse.map(b => words(b)(32 * i + 31, 32 * i)))
+                val vertical = TrElementWidth.select(first.sew) { e =>
+                    val n = e / 4
+                    Cat((0 until beatBytes * 2).reverse.map { k =>
+                        val row = k / n
+                        val col = i * n + k % n
+                        val bank = (Integer.reverse(row / 8) >>> (32 - log2Ceil(layout.banks))) ^ (col / 8)
+                        slices(bank)((row % 8) * 8 + col % 8)
+                    })
+                }
+                lane.bits := Mux(first.transpose, vertical, horizontal)
+            }
+        } else {
+            for ((lane, pos) <- results.io.enq.bits.zip(positions)) {
+                lane.valid := pos.valid
+                lane.bits := new TrLineRoute(layout, pos.bits).gather(io.words)
+            }
         }
     }
 }
@@ -318,9 +388,12 @@ private[cute] class TrXorArray(implicit p: Parameters) extends CuteModule {
     val firstNibble = (entry % ReduceGroupSize.U) << log2Ceil(2 * ReduceWidthByte)
     val firstBank = layout.bank(firstRow, firstNibble)
     val computeGo = io.compute.BankAddr.fire
-    io.compute.BankAddr.ready := !io.read.map(_.valid).reduce(_ || _) &&
-        !io.write.map(_.valid).reduce(_ || _)
+    // ADC/BDC advance on ComputeGo. TC grants their TR exclusively until
+    // the final read, so a bank must never defer a compute request locally.
+    io.compute.BankAddr.ready := true.B
     when (computeGo) {
+        assert(!io.read.map(_.valid).reduce(_ || _) && !io.write.map(_.valid).reduce(_ || _),
+            "MMA and memory cannot own the same TR port")
         assert(io.compute.BankAddr.bits.map(_ === entry).reduce(_ && _),
             "MTE lanes must address the same TR entry")
     }
@@ -333,6 +406,11 @@ private[cute] class TrXorArray(implicit p: Parameters) extends CuteModule {
         c <- 0 until ReduceWidthByte / 4
     } yield (r, c, (Integer.reverse(r) >>> (32 - bankBits)) ^ c)
     require(blocks.map(_._3).distinct.size == blocks.size)
+    // Rows and chunks span independent bank bits. Only the fixed bits
+    // select the group, the others permute words within that group.
+    private val varying = blocks.map(_._3).reduce(_ | _)
+    require((1 << Integer.bitCount(varying)) == blocks.size)
+    private val fixed = (layout.banks - 1) ^ varying
     private val words = Wire(Vec(layout.banks, UInt(256.W)))
     private val readBank = RegEnable(firstBank, computeGo)
     private val half = RegEnable(firstRow.pad(3)(2), computeGo)
@@ -343,12 +421,13 @@ private[cute] class TrXorArray(implicit p: Parameters) extends CuteModule {
         val read = io.read(bank)
         val write = io.write(bank)
         assert(!(read.valid && write.valid), "a TR SRAM cannot read and write on the same edge")
-        val selects = blocks.map { case (_, _, delta) => firstBank === (bank ^ delta).U }
-        val addresses = blocks.map { case (r, c, _) =>
-            layout.address(firstRow +& (8 * r).U, firstNibble +& (8 * c).U)
-        }
-        sram.io.r.req.valid := read.valid || (computeGo && selects.reduce(_ || _))
-        sram.io.r.req.bits.setIdx := Mux(read.valid, read.bits, Mux1H(selects, addresses))
+        // Chunks of one MTE row never cross a memory beat. The row bits
+        // removed by the bank swizzle do not participate in the set index.
+        val rowDelta = Reverse(firstBank ^ bank.U(bankBits.W)) & ((Matrix_MN - 1) / 8).U
+        val computeAddress = layout.address(firstRow | (rowDelta << 3), firstNibble)
+        val inGroup = (firstBank & fixed.U) === (bank & fixed).U
+        sram.io.r.req.valid := read.valid || (computeGo && inGroup)
+        sram.io.r.req.bits.setIdx := Mux(read.valid, read.bits, computeAddress)
         sram.io.w.req.valid := write.valid
         sram.io.w.req.bits.setIdx := write.bits.address
         sram.io.w.req.bits.waymask.get := write.bits.mask

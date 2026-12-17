@@ -317,20 +317,19 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         channelCount: Int,
         contextName: String
     ): Unit = {
-        val nameContext = VerilogNameHelper.sanitize(contextName)
         connectLoaderRequests(loader, mmu, channelCount)
 
-        val arb = Module(new Arbiter(new MMUResponseIO, channelCount))
-            .suggestName(s"${nameContext}_legacy_resp_arbiter")
-        for (i <- 0 until channelCount) {
-            arb.io.in(i).valid := mmu.Response(i).valid
-            arb.io.in(i).bits := mmu.Response(i).bits
-            mmu.Response(i).ready := arb.io.in(i).ready
+        // The legacy arbiter grants the lowest valid lane. Use the same
+        // one-hot grant for the coordinates and data, avoiding a wide mux chain.
+        val inputs = mmu.Response.take(channelCount)
+        val valid = VecInit(inputs.map(_.valid)).asUInt
+        val grant = PriorityEncoderOH(valid).suggestName(VerilogNameHelper.sanitize(contextName) + "_response_grant")
+        val out = loader.Response(0)
+        out.valid := valid.orR
+        out.bits := Mux1H(grant.asBools, inputs.map(_.bits))
+        for ((in, i) <- inputs.zipWithIndex) {
+            in.ready := out.ready && (if (i == 0) true.B else !valid(i - 1, 0).orR)
         }
-
-        loader.Response(0).valid := arb.io.out.valid
-        loader.Response(0).bits := arb.io.out.bits
-        arb.io.out.ready := loader.Response(0).ready
         for (i <- 1 until channelCount) {
             loader.Response(i).valid := false.B
             loader.Response(i).bits := DontCare
@@ -389,26 +388,8 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     val AccMatrixRegs = Seq.tabulate(AccMatrixRegCount)(i => Module(new AccMatrixReg(i))).toVector
 
-    val ASMRegs = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Seq.tabulate(2)(i => Module(new ABScaleMatrixReg)).toVector
-    ) // Double-buffered storage.
-    val ASC = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Module(new AScaleController)
-    )
-    val ASL = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Module(new AScaleLoader)
-    )
-
-    val BSMRegs = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Seq.tabulate(2)(i => Module(new ABScaleMatrixReg)).toVector
-    ) // Double-buffered storage.
-    val BSC = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Module(new BScaleController)
-    )
-    val BSL = Option.when(cuteMatrixExtension.enableScalingFactor)(
-      Module(new BScaleLoader)
-    )
-
+    private val scaleLoaders = if (cuteMatrixExtension.enableScalingFactor)
+        Seq.tabulate(2)(i => Module(new ScaleLoaderLegacy(i)).suggestName(s"scaleLoader$i")) else Seq.empty
     val CDC = Module(new CDataController()(outer.cdcParameters))
     val accMemory = Module(new AccMemoryWrapper(accMemoryContext)(outer.accMemoryParameters)).suggestName(s"${accMemoryContext}_wrapper")
 
@@ -430,14 +411,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     ADC.io.ConfigInfo <> TaskCtrl.io.ADC_MicroTask_Config
     ADC.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
 
-    ASC.foreach { asc =>
-        // Default ASC inputs.
-        asc.io.FromMatrixRegIO.Data.valid := false.B
-        asc.io.FromMatrixRegIO.Data.bits := 0.U.asTypeOf(asc.io.FromMatrixRegIO.Data.bits)
-        asc.io.FromMatrixRegIO.BankAddr.ready := false.B
-        asc.io.ConfigInfo <> TaskCtrl.io.ASC_MicroTask_Config.get
-        asc.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
-    }
 
     // Default trLoader0 inputs.
     trLoader0.io.ConfigInfo <> TaskCtrl.io.trLoader0Config
@@ -459,12 +432,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         connectWithResponseArbiter(trLoader0.io.LocalMMUIO, MMU.io.trLoader0Memory, TrMatrixRegNBanks, trLoader0BridgeContext)
     }
 
-    ASL.foreach { asl =>
-    // Default ASL inputs.
-        asl.io.ConfigInfo <> TaskCtrl.io.ASL_MicroTask_Config.get
-        asl.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
-        connectWithResponseArbiter(asl.io.LocalMMUIO, MMU.io.ASLocalMMUIO, TrMatrixRegNBanks, "ASL_legacy_1resp")
-    }
 
     // Default BDC inputs.
     BDC.io.FromMatrixRegIO.Data.valid := false.B
@@ -472,14 +439,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     BDC.io.ConfigInfo <> TaskCtrl.io.BDC_MicroTask_Config
     BDC.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
 
-    BSC.foreach { bsc =>
-    // Default BSC inputs.
-        bsc.io.FromMatrixRegIO.Data.valid := false.B
-        bsc.io.FromMatrixRegIO.Data.bits := 0.U.asTypeOf(bsc.io.FromMatrixRegIO.Data.bits)
-        bsc.io.FromMatrixRegIO.BankAddr.ready := false.B
-        bsc.io.ConfigInfo <> TaskCtrl.io.BSC_MicroTask_Config.get
-        bsc.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
-    }
 
     // Default trLoader1 inputs.
     trLoader1.io.ConfigInfo <> TaskCtrl.io.trLoader1Config
@@ -501,21 +460,20 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         connectWithResponseArbiter(trLoader1.io.LocalMMUIO, MMU.io.trLoader1Memory, TrMatrixRegNBanks, trLoader1BridgeContext)
     }
 
-    BSL.foreach { bsl =>
-    // Default BSL inputs.
-        bsl.io.ConfigInfo <> TaskCtrl.io.BSL_MicroTask_Config.get
-        bsl.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
-        connectWithResponseArbiter(bsl.io.LocalMMUIO, MMU.io.BSLocalMMUIO, TrMatrixRegNBanks, "BSL_legacy_1resp")
-    }
 
-    if (!cuteMatrixExtension.enableScalingFactor) {
-        for (i <- 0 until TrMatrixRegNBanks) {
-            MMU.io.ASLocalMMUIO.Request(i).valid := false.B
-            MMU.io.ASLocalMMUIO.Request(i).bits := 0.U.asTypeOf(MMU.io.ASLocalMMUIO.Request(i).bits)
-            MMU.io.ASLocalMMUIO.Response(i).ready := false.B
-            MMU.io.BSLocalMMUIO.Request(i).valid := false.B
-            MMU.io.BSLocalMMUIO.Request(i).bits := 0.U.asTypeOf(MMU.io.BSLocalMMUIO.Request(i).bits)
-            MMU.io.BSLocalMMUIO.Response(i).ready := false.B
+    private val scaleLoadPorts = Seq(MMU.io.scaleLoader0Memory, MMU.io.scaleLoader1Memory)
+    if (cuteMatrixExtension.enableScalingFactor) {
+        for ((loader, i) <- scaleLoaders.zipWithIndex) {
+            loader.io.control <> TaskCtrl.io.scaleLoaders.get(i)
+            connectWithResponseArbiter(loader.io.memory, scaleLoadPorts(i), TrMatrixRegNBanks, s"SL${i}_legacy_1resp")
+        }
+    } else {
+        for (port <- scaleLoadPorts :+ MMU.io.scaleStorer0Memory) {
+            port.Request.foreach { req =>
+                req.valid := false.B
+                req.bits := 0.U.asTypeOf(req.bits)
+            }
+            port.Response.foreach(_.ready := false.B)
         }
     }
 
@@ -525,8 +483,36 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     CDC.io.ConfigInfo <> TaskCtrl.io.CDC_MicroTask_Config
     CDC.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
 
-    trStorer0.io.command <> TaskCtrl.io.trStorer0.command
-    trStorer0.io.done <> TaskCtrl.io.trStorer0.done
+    private val scaleStorer = Option.when(cuteMatrixExtension.enableScalingFactor)(Module(new ScaleStorerLegacy))
+    private val storePort = TaskCtrl.io.trStorer0
+    if (scaleStorer.isEmpty) {
+        trStorer0.io.command <> storePort.command
+        trStorer0.io.done <> storePort.done
+    } else {
+        val ss = scaleStorer.get
+        val control = ss.io.control
+        val cmd = storePort.command.bits
+        val scale = cmd.widths === Bundles.MSew.scale
+        trStorer0.io.command.bits := cmd
+        trStorer0.io.command.valid := storePort.command.valid && !scale
+        control.command.valid := storePort.command.valid && scale
+        control.command.bits.regId := cmd.regId
+        control.command.bits.base := cmd.base
+        control.command.bits.stride := cmd.stride
+        control.command.bits.rows := cmd.rows
+        control.command.bits.groups := cmd.columns
+        control.command.bits.transpose := cmd.transpose
+        control.command.bits.zero := false.B
+        control.command.bits.pc.zip(cmd.pc).foreach { case (to, from) => to := from }
+        control.command.bits.coreid.zip(cmd.coreid).foreach { case (to, from) => to := from }
+        storePort.command.ready := Mux(scale, control.command.ready, trStorer0.io.command.ready)
+        trStorer0.io.done.ready := storePort.done.ready
+        control.done.ready := storePort.done.ready
+        storePort.done.valid := trStorer0.io.done.valid || control.done.valid
+        storePort.done.bits := true.B
+        assert(!(trStorer0.io.done.valid && control.done.valid))
+        connectWithResponseArbiter(ss.io.memory, MMU.io.scaleStorer0Memory, TrMatrixRegNBanks, "SS0_legacy_1resp")
+    }
     connectLoaderRequests(trStorer0.io.memory, MMU.io.trStorer0Memory, TrMatrixRegNBanks)
     if (TrStorer0UseLegacyLoader) {
         // All physical lanes remain reachable; the legacy interface delivers one ACK.
@@ -610,20 +596,12 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     MTE.io.VectorA <> ADC.io.VectorA
     MTE.io.VectorB <> BDC.io.VectorB
-    MTE.io.ScaleA.zip(ASC).foreach { case (scaleA, asc) =>
-        scaleA <> asc.io.ScaleA
-    }
-    MTE.io.ScaleB.zip(BSC).foreach { case (scaleB, bsc) =>
-        scaleB <> bsc.io.ScaleB
-    }
     MTE.io.MatrixC <> CDC.io.Matrix_C
     MTE.io.MatrixD <> CDC.io.ResultMatrix_D
     MTE.io.ConfigInfo <> TaskCtrl.io.MTE_MicroTask_Config
     MTE.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
     ADC.io.ComputeGo := MTE.io.ComputeGo
     BDC.io.ComputeGo := MTE.io.ComputeGo
-    ASC.foreach(_.io.ComputeGo := MTE.io.ComputeGo)
-    BSC.foreach(_.io.ComputeGo := MTE.io.ComputeGo)
     CDC.io.ComputeGo := MTE.io.ComputeGo
     
     // Connect to the CPU MMU or IOMMU in a future integration.
@@ -660,81 +638,11 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
 
     // Assign default inputs for each MatrixReg.
     
-    // TR MatrixReg
-    if (cuteMatrixExtension.enableScalingFactor) {
-        // AB Scale Regs
-        (ASMRegs.get ++ BSMRegs.get).foreach { reg =>
-            reg.io.FromScaleController.BankAddr.valid := false.B
-            reg.io.FromScaleController.BankAddr.bits := 0.U.asTypeOf(reg.io.FromScaleController.BankAddr.bits)
-            reg.io.FromScaleLoader.BankAddr := 0.U.asTypeOf(reg.io.FromScaleLoader.BankAddr)
-            reg.io.FromScaleLoader.Data := 0.U.asTypeOf(reg.io.FromScaleLoader.Data)
-        }
-    }
-
     // ACC MatrixReg
     for (i <- 0 until AccMatrixRegCount){
         AccMatrixRegs(i).io.MatrixRegIO.FromDataController.ReadWriteRequest := 0.U
         AccMatrixRegs(i).io.MatrixRegIO.FromMemoryLoader.LoadReadWriteRequest := 0.U
         AccMatrixRegs(i).io.MatrixRegIO.FromMemoryLoader.StoreReadWriteRequest := 0.U
-    }
-
-    // ============================================
-        // A Scale MatrixReg routing logic (double-buffered).
-    // ============================================
-    def connectScaleControlToRegs(
-        spadId: UInt,
-        ScaleCtrlIO: ABScaleControlMatrixRegIO,
-        ScaleRegs: Seq[ABScaleMatrixReg]
-    ): Unit = {
-        // ASC selects ScaleRegs and the MatrixReg selected by SpadId.
-        for (spadIdx <- 0 until ScaleRegs.length) {
-            val dest = ScaleRegs(spadIdx).io.FromScaleController
-            val ascSel = spadId === spadIdx.U
-            when(ascSel) {
-                dest.BankAddr.valid := ScaleCtrlIO.BankAddr.valid
-                dest.BankAddr.bits := ScaleCtrlIO.BankAddr.bits
-            }.otherwise {
-                dest.BankAddr.valid := false.B
-                dest.BankAddr.bits := DontCare
-            }
-        }
-
-        // ASC receives ScaleRegs responses.
-        val sels = ScaleRegs.indices.map(spadId === _.U)
-        ScaleCtrlIO.BankAddr.ready := Mux1H(sels zip ScaleRegs.map(_.io.FromScaleController.BankAddr.ready))
-        ScaleCtrlIO.Data.valid     := Mux1H(sels zip ScaleRegs.map(_.io.FromScaleController.Data.valid))
-        ScaleCtrlIO.Data.bits      := Mux1H(sels zip ScaleRegs.map(_.io.FromScaleController.Data.bits))
-    }
-
-    def connectScaleLoaderToRegs(
-        spadId: UInt,
-        ScaleLoaderIO: ABScaleLoaderMatrixRegIO,
-        ScaleRegs: Seq[ABScaleMatrixReg]
-    ): Unit = {
-        // ASL selects ScaleRegs and the MatrixReg selected by SpadId.
-        for (spadIdx <- 0 until ScaleRegs.length) {
-            val dest = ScaleRegs(spadIdx).io.FromScaleLoader
-            val aslSel = spadId === spadIdx.U
-            when(aslSel) {
-                dest.BankAddr := ScaleLoaderIO.BankAddr
-                dest.Data := ScaleLoaderIO.Data
-            }.otherwise {
-                dest.BankAddr.valid := false.B
-                dest.BankAddr.bits := DontCare
-                dest.Data.valid := false.B
-                dest.Data.bits := DontCare
-            }
-        }
-    }
-
-    ASC.zip(ASL).zip(ASMRegs).foreach { case ((asc, asl), asmRegs) =>
-        connectScaleControlToRegs(asc.io.SpadId, asc.io.FromMatrixRegIO, asmRegs)
-        connectScaleLoaderToRegs(asl.io.SpadId, asl.io.ToMatrixRegIO, asmRegs)
-    }
-
-    BSC.zip(BSL).zip(BSMRegs).foreach { case ((bsc, bsl), bsmRegs) =>
-        connectScaleControlToRegs(bsc.io.SpadId, bsc.io.FromMatrixRegIO, bsmRegs)
-        connectScaleLoaderToRegs(bsl.io.SpadId, bsl.io.ToMatrixRegIO, bsmRegs)
     }
 
     // Each FU has one permutation network, shared across its four possible TRs.
@@ -748,27 +656,79 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         w
     }
     for ((register, i) <- TrMatrixRegs.zipWithIndex) {
-        val hits = trLoaders.zip(writeRouters).map { case (l, w) =>
-            l.io.MatrixRegId === i.U && w.io.writes.map(_.valid).reduce(_ || _)
-        }
-        assert(PopCount(hits) <= 1.U, "simultaneous TR loads must target different registers")
+        // A loader owns its destination for the entire run, including response
+        // bubbles. Idle register IDs are stale and must never select a payload.
+        val owners = trLoaders.map(l => l.io.writing && l.io.MatrixRegId === i.U)
+        assert(PopCount(owners) <= 1.U, "simultaneous TR loads must target different registers")
         for ((dest, bank) <- register.io.write.zipWithIndex) {
             val in = writeRouters.map(_.io.writes(bank))
-            dest.valid := hits.zip(in).map { case (hit, port) => hit && port.valid }.reduce(_ || _)
-            // The valid sideband protects the SRAM; inactive payloads need no zero gating.
-            dest.bits := Mux(hits.head, in.head.bits, in(1).bits)
+            dest.valid := owners.zip(in).map { case (owner, port) => owner && port.valid }.reduce(_ || _)
+            dest.bits := Mux(owners.head, in.head.bits, in(1).bits)
         }
     }
 
     val trReadRouter = Module(new TrMatrixRegReadPortRouter)
     val trReaders = Seq(ADC.io.FromMatrixRegIO, BDC.io.FromMatrixRegIO)
     val trReaderIds = Seq(ADC.io.MatrixRegId, BDC.io.MatrixRegId)
+    // Decode the next bank group while MTE resolves the operand handshake.
+    // The router records a return only when both sides accept the read.
+    val pendingReads = Seq(ADC.io.readPending, BDC.io.readPending)
     for (c <- trReaders.indices) {
         trReadRouter.io.clients(c) <> trReaders(c)
+        trReadRouter.io.clients(c).BankAddr.valid := pendingReads(c)
         trReadRouter.io.regIds(c) := trReaderIds(c)
     }
     for (r <- 0 until TrMatrixRegCount) {
-        TrMatrixRegs(r).io.compute <> trReadRouter.io.registers(r)
+        val port = TrMatrixRegs(r).io.compute
+        val routed = trReadRouter.io.registers(r)
+        port <> routed
+        port.BankAddr.valid := routed.BankAddr.valid && MTE.io.ComputeGo
+        routed.BankAddr.ready := port.BankAddr.ready && MTE.io.ComputeGo
+    }
+
+    if (scaleLoaders.nonEmpty) {
+        val regs = Seq.tabulate(TrMatrixRegCount)(i => Module(new ScaleMatrixReg).suggestName(s"scaleReg_$i"))
+        val ss = scaleStorer.get
+        val storeSelect = UIntToOH(ss.io.regId, TrMatrixRegCount)
+        val storeOwner = RegEnable(storeSelect, ss.io.read.valid)
+        ss.io.data := Mux1H(storeOwner, regs.map(_.io.storeData))
+        val compute = TaskCtrl.io.MTE_MicroTask_Config
+        val kind = RegEnable(compute.computeType, compute.MicroTaskValid)
+        val count = ScaleVecWidth(kind)
+        val active = cuteFpeConfig.needsScale(kind)
+        val readers = Seq(ADC.io.scaleRead.get, BDC.io.scaleRead.get)
+        val readHits = readers.zip(trReaderIds).map { case (rd, id) =>
+            VecInit(regs.indices.map(i => active && rd.valid && id === i.U))
+        }
+        for ((reg, i) <- regs.zipWithIndex) {
+            reg.io.store.valid := ss.io.read.valid && storeSelect(i)
+            reg.io.store.bits := ss.io.read.bits
+            val owners = scaleLoaders.map(l => l.io.writing && l.io.regId === i.U)
+            assert(PopCount(owners) <= 1.U, "simultaneous scale loads must target different registers")
+            reg.io.write.valid := owners.zip(scaleLoaders).map { case (owner, l) => owner && l.io.write.valid }.reduce(_ || _)
+            reg.io.write.bits := Mux(owners.head, scaleLoaders.head.io.write.bits, scaleLoaders.last.io.write.bits)
+            val hits = readHits.map(_(i))
+            val addr = Mux1H(hits, readers.map(_.bits))
+            reg.io.read.valid := hits.reduce(_ || _)
+            reg.io.read.bits.row := addr.row
+            reg.io.read.bits.group := addr.k * count
+        }
+        for ((out, i) <- Seq(MTE.io.ScaleA.get, MTE.io.ScaleB.get).zipWithIndex) {
+            val hits = readHits(i)
+            val response = RegNext(hits, 0.U.asTypeOf(hits))
+            val first = RegEnable(readers(i).bits.k * count, hits.asUInt.orR)
+            val perRow = cuteMatrixExtension.scaleRowBytes(Tensor_K) / ReduceGroupSize
+            val shift = if (perRow == 1) 0.U else first(log2Ceil(perRow)-1, 0) << 3
+            val lanes = Mux1H(response, regs.map(_.io.data))
+            val mask = VecInit((0 until ScaleWidth / 8).map(j => Fill(8, j.U < count))).asUInt
+            val bits = VecInit(lanes.map(v => (v >> shift) & mask)).asUInt
+            val returned = response.asUInt.orR
+            val hold = RegEnable(bits, returned && !out.ready)
+            val held = RegInit(false.B)
+            when (returned || out.fire) { held := returned && !out.ready }
+            out.valid := returned || held
+            out.bits := Mux(held, hold, bits)
+        }
     }
 
     val storeReads = Module(new TrLineReadRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte,
@@ -778,7 +738,8 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     val storeSelect = UIntToOH(trStorer0.io.regId, TrMatrixRegCount)
     val storeOwner = RegEnable(storeSelect, storeReads.io.request.fire)
     storeReads.io.words := Mux1H(storeOwner, TrMatrixRegs.map(_.io.result))
-    storeReads.io.enable := !Mux1H(storeSelect, TrMatrixRegs.map(_.io.write.map(_.valid).reduce(_ || _)))
+    // TC orders stores against loads and reserves the TR read port until done.
+    storeReads.io.enable := true.B
     for ((register, i) <- TrMatrixRegs.zipWithIndex) {
         register.io.read := storeReads.io.reads
         for ((port, request) <- register.io.read.zip(storeReads.io.reads)) {
@@ -786,6 +747,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         }
         when (storeReads.io.request.valid && storeSelect(i)) {
             assert(!register.io.compute.BankAddr.valid, "compute and store cannot own the same TR")
+            assert(!register.io.write.map(_.valid).reduce(_ || _), "a store cannot overlap a write to its TR")
         }
     }
 

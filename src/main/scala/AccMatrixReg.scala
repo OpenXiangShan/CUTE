@@ -71,21 +71,20 @@ class AccMatrixReg(scp_id: Int)(implicit p: Parameters) extends CuteModule {
 
         val dc = io.MatrixRegIO.FromDataController
         val store = io.MatrixRegIO.FromMemoryLoader.ReadRequestToMatrixReg
-        val readAddr = Seq(
-            Mux(decodeRequest.IsReadFromDataController, dc.ReadBankAddr(bankIdx).bits, store.BankAddr(bankIdx)(0).bits),
-            store.BankAddr(bankIdx)(1).bits
-        )
-        val readValid = Seq(
-            (decodeRequest.IsReadFromDataController && dc.ReadBankAddr(bankIdx).valid) ||
-                (decodeRequest.IsReadFromMemoryLoader && store.BankAddr(bankIdx)(0).valid),
-            decodeRequest.IsReadFromMemoryLoader && store.BankAddr(bankIdx)(1).valid
-        )
+        val dcRead = decodeRequest.IsReadFromDataController && dc.ReadBankAddr(bankIdx).valid
+        val storeRead = store.BankAddr(bankIdx).map(port => decodeRequest.IsReadFromMemoryLoader && port.valid)
+        val readValid = Seq(dcRead || storeRead(0), storeRead(1))
+        val readAddr = Seq(Mux(dcRead, dc.ReadBankAddr(bankIdx).bits, store.BankAddr(bankIdx)(0).bits),
+            store.BankAddr(bankIdx)(1).bits)
+        // Decode parity at each source before merging the three addresses.
+        val sources = (dcRead -> dc.ReadBankAddr(bankIdx).bits) +:
+            storeRead.zip(store.BankAddr(bankIdx).map(_.bits))
         val memories = Seq(evenBank, oddBank)
         for ((mem, parity) <- memories.zipWithIndex) {
-            val select = readAddr.indices.map(i => readValid(i) && readAddr(i)(0) === parity.U)
+            val select = sources.map { case (valid, addr) => valid && addr(0) === parity.U }
             assert(PopCount(select) <= 1.U, "ACC read slots must select different SRAMs")
             mem.io.r.req.valid := select.reduce(_ || _)
-            mem.io.r.req.bits.setIdx := Mux(select(0), readAddr(0), readAddr(1)) >> 1
+            mem.io.r.req.bits.setIdx := Mux1H(select, sources.map(_._2 >> 1))
         }
         for (slot <- readAddr.indices) {
             val odd = RegNext(readAddr(slot)(0))
@@ -112,53 +111,25 @@ class AccMatrixReg(scp_id: Int)(implicit p: Parameters) extends CuteModule {
                 loaderWrites(lane).Data.valid,
                 loaderWrites(lane).ByteMask.valid
             )
-            loaderLaneValid(lane) := decodeRequest.IsWriteFromMemoryLoader && valids.andR
+            loaderLaneValid(lane) := decodeRequest.IsWriteFromMemoryLoader && loaderWrites(lane).BankAddr.valid
             assert(valids === 0.U || valids.andR, "AccMatrixReg: loader lane valids must agree")
         }
-        val loaderEvenSelect = VecInit((0 until 2).map { lane =>
-            loaderLaneValid(lane) && !loaderWrites(lane).BankAddr.bits(0)
-        })
-        val loaderOddSelect = VecInit((0 until 2).map { lane =>
-            loaderLaneValid(lane) && loaderWrites(lane).BankAddr.bits(0)
-        })
-        assert(PopCount(loaderEvenSelect) <= 1.U, "AccMatrixReg: multiple loader writes target even SRAM")
-        assert(PopCount(loaderOddSelect) <= 1.U, "AccMatrixReg: multiple loader writes target odd SRAM")
-
-        val loaderEvenWrite = Mux1H(loaderEvenSelect, loaderWrites)
-        val loaderOddWrite = Mux1H(loaderOddSelect, loaderWrites)
-        val dcWritesEven = dcWriteValid && !dcWriteAddr(0)
-        val dcWritesOdd = dcWriteValid && dcWriteAddr(0)
-
-        val evenWriteValid = dcWritesEven || loaderEvenSelect.asUInt.orR
-        val evenWriteAddr = Mux(dcWritesEven, dcWriteAddr, loaderEvenWrite.BankAddr.bits)
-        val evenWriteData = Mux(dcWritesEven, dcWriteData, loaderEvenWrite.Data.bits)
-        val evenWriteMask = Mux(
-            dcWritesEven,
-            Fill(AccMatrixRegEntryByteSize, true.B),
-            loaderEvenWrite.ByteMask.bits
-        )
-        val oddWriteValid = dcWritesOdd || loaderOddSelect.asUInt.orR
-        val oddWriteAddr = Mux(dcWritesOdd, dcWriteAddr, loaderOddWrite.BankAddr.bits)
-        val oddWriteData = Mux(dcWritesOdd, dcWriteData, loaderOddWrite.Data.bits)
-        val oddWriteMask = Mux(
-            dcWritesOdd,
-            Fill(AccMatrixRegEntryByteSize, true.B),
-            loaderOddWrite.ByteMask.bits
-        )
-
-        evenBank.io.w.req.valid := evenWriteValid
-        evenBank.io.w.req.bits.setIdx := evenWriteAddr >> 1
-        evenBank.io.w.req.bits.waymask.get := evenWriteMask
-        evenBank.io.w.req.bits.data := evenWriteData.asTypeOf(Vec(AccMatrixRegEntryByteSize, UInt(8.W)))
-        oddBank.io.w.req.valid := oddWriteValid
-        oddBank.io.w.req.bits.setIdx := oddWriteAddr >> 1
-        oddBank.io.w.req.bits.waymask.get := oddWriteMask
-        oddBank.io.w.req.bits.data := oddWriteData.asTypeOf(Vec(AccMatrixRegEntryByteSize, UInt(8.W)))
-
-        assert(!(evenBank.io.r.req.valid && evenWriteValid),
-            "AccMatrixReg: even single-port SRAM read/write conflict")
-        assert(!(oddBank.io.r.req.valid && oddWriteValid),
-            "AccMatrixReg: odd single-port SRAM read/write conflict")
+        for ((mem, parity) <- memories.zipWithIndex) {
+            val compute = dcWriteValid && dcWriteAddr(0) === parity.U
+            val load = loaderWrites.indices.map { lane =>
+                loaderLaneValid(lane) && loaderWrites(lane).BankAddr.bits(0) === parity.U
+            }
+            val select = compute +: load
+            val write = mem.io.w.req
+            assert(PopCount(select) <= 1.U, "ACC writes must select different SRAMs")
+            write.valid := select.reduce(_ || _)
+            write.bits.setIdx := Mux1H(select, dcWriteAddr +: loaderWrites.map(_.BankAddr.bits)) >> 1
+            write.bits.data := Mux1H(select, dcWriteData +: loaderWrites.map(_.Data.bits))
+                .asTypeOf(Vec(AccMatrixRegEntryByteSize, UInt(8.W)))
+            val full = Fill(AccMatrixRegEntryByteSize, true.B)
+            write.bits.waymask.get := Mux1H(select, full +: loaderWrites.map(_.ByteMask.bits))
+            assert(!(mem.io.r.req.valid && write.valid), "ACC single-port SRAM read/write conflict")
+        }
 
         (evenBank, oddBank)
     }

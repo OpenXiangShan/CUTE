@@ -151,6 +151,8 @@ class MemoryFUConfigSpec extends AnyFlatSpec {
   it should "parse independent TS0 legacy and numeric modes and preserve old omitted AS" in {
     import ResponseChannelHelper._
     val presets = Seq("TL0LTL1LAL0LTS0LAS0L", "TL08TL18AL08TS08AS08", "TL0LTL1LAL02TS0LAS08")
+    assert(parseLoaderBridgeChannelConfig("TL0LTL1LSL0LSL1LAL0LTS0LSS0LAS0L").render == presets.head)
+    assertThrows[IllegalArgumentException](parseLoaderBridgeChannelConfig("TL0LTL1LAL0LTS0LSS08AS0L"))
     for (preset <- presets) {
       val params = CuteParams(CuteParams.CUTE_8Tops_128SCP.profile.withChannels(preset))
       assert(params.parsedLoaderBridgeChannelConfig.render == preset)

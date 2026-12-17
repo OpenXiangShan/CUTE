@@ -32,6 +32,7 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
         val ConfigInfo = Flipped(new TrLoadTaskConfigIO)
         val LocalMMUIO = Flipped(new LocalMMUIO)
         val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
+        val writing = Output(Bool())
         val lines = Vec(lanes, Decoupled(new TrLineWrite(Tensor_MN, Tensor_K, outsideDataWidthByte)))
         val perfProbe = Output(new TrLoadPerfProbe)
     })
@@ -50,26 +51,35 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
     private val taskBeats = Mux(cfg.LoadTaskInfo.Is_ZeroLoad, (Tensor_K / outsideDataWidthByte).U, cfg.Tensor.K_Beat_Count)
     protected val rows = RegEnable(taskRows, accept)
     protected val beats = RegEnable(taskBeats, accept)
-    private val tailLength = (cfg.Tensor.TailByteMask << 1) - cfg.Tensor.oddE4Tail
-    private val tailMask = RegEnable(Mux(cfg.Tensor.HasTail && !cfg.LoadTaskInfo.Is_ZeroLoad,
-        VecInit((0 until outsideDataWidthByte * 2).map(i => i.U < tailLength)).asUInt, Fill(outsideDataWidthByte * 2, true.B)), accept)
+    private val tailBytes = RegEnable(cfg.Tensor.TailByteMask, accept)
+    private val oddTail = RegEnable(cfg.Tensor.oddE4Tail, accept)
+    private val hasTail = RegEnable(cfg.Tensor.HasTail && !cfg.LoadTaskInfo.Is_ZeroLoad, accept)
+    private val tailMask = VecInit((0 until outsideDataWidthByte * 2).map { nibble =>
+        val byte = nibble / 2
+        val present = if (nibble % 2 == 0) byte.U < tailBytes
+            else byte.U < tailBytes && (!oddTail || (byte + 1).U =/= tailBytes)
+        !hasTail || present
+    }).asUInt
     io.MatrixRegId := RegEnable(cfg.MatrixRegId, accept)
+    io.writing := state === run
+    // The first response (including zero fill) may commit in the first run cycle.
+    // Form the product from registered dimensions in parallel with that response.
+    private val first = RegNext(accept, false.B)
     private val remaining = Reg(UInt(countBits.W))
+    private val left = Wire(UInt(countBits.W))
+    left := Mux(first, rows * beats, remaining)
     private val acceptedLines = PopCount(io.lines.map(_.fire))
     when (accept) {
-        remaining := taskRows * taskBeats
         state := Mux(taskRows === 0.U || taskBeats === 0.U, finish, run)
-    }
-    when (state === run) {
-        assert(acceptedLines <= remaining)
-        remaining := remaining - acceptedLines
-        when (acceptedLines === remaining) { state := finish }
+    }.elsewhen (state === run) {
+        assert(acceptedLines <= left)
+        remaining := left - acceptedLines
+        when (acceptedLines === left) { state := finish }
     }
     when (cfg.MicroTaskEndValid && cfg.MicroTaskEndReady) { state := idle }
 
     io.perfProbe := 0.U.asTypeOf(io.perfProbe)
-    // Each backend supplies its memory traversal. Both use the same response tags,
-    // tail masks, zero generation and completion count.
+    // Each backend supplies its memory traversal and shares the line write path.
     protected class Lane(val i: Int) {
         val row = Reg(UInt(rowBits.W))
         val beat = Reg(UInt(beatBits.W))
@@ -77,27 +87,58 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
 
         def issue(memoryRow: UInt): (DecoupledIO[MMURequestIO], Bool) = {
             val active = state === run && row < rows
-            // Keep the bridge's existing bank field at addrBits. Only the
-            // executing loader interprets the high coordinate bits on return.
-            val tag = Cat(beat, memoryRow(rowBits - 1, 0), 0.U(addrBits.W))
-            require(tag.getWidth <= 60)
             val offer = Wire(Decoupled(new MMURequestIO))
             offer.bits := 0.U.asTypeOf(offer.bits)
             offer.valid := active && !zero
             offer.bits.IsTranspose := transpose
             offer.bits.RequestMask := Fill(MMUMaskWidth, true.B)
             offer.bits.RequestConherent := coherent
-            offer.bits.RequestSourceID := tag
 
             val line = io.lines(i)
-            val buffered = Queue(io.LocalMMUIO.Response(i), TrLoadResponseFifoDepth, pipe = true, flow = true)
-            val id = buffered.bits.ReseponseSourceID >> addrBits
-            val outer = Mux(zero, row, id(rowBits - 1, 0))
-            val k = Mux(zero, beat, id(rowBits + beatBits - 1, rowBits))
+            // A single lane owns the entire write port. Only parallel lanes
+            // need queues to hold returns while another line wins a bank.
+            val response = io.LocalMMUIO.Response(i)
+            val buffered = if (lanes == 1) response else
+                Queue(response, TrLoadResponseFifoDepth, pipe = true, flow = true)
             line.valid := state === run && Mux(zero, active, buffered.valid)
             buffered.ready := state === run && !zero && line.ready
-            line.bits.position.fromMemory(outer, k, transpose, sew, outsideDataWidthByte)
-            line.bits.mask := Mux(k === beats - 1.U, tailMask, Fill(outsideDataWidthByte * 2, true.B))
+
+            // The bridge routes by the low memory coordinates. A single lane
+            // carries predecoded TR coordinates above them to shorten the return path.
+            val location = Cat(beat, memoryRow(rowBits - 1, 0), 0.U(addrBits.W))
+            val pos = line.bits.position
+            val tail = Wire(Bool())
+            if (lanes == 1) {
+                val issued = Wire(chiselTypeOf(pos))
+                issued.fromMemory(memoryRow, beat, transpose, sew, outsideDataWidthByte)
+                val tag = Wire(new Bundle {
+                    val last = Bool()
+                    val row = chiselTypeOf(pos.row)
+                    val column = chiselTypeOf(pos.column)
+                    val route = chiselTypeOf(location)
+                })
+                require(tag.getWidth <= 60)
+                tag.last := beat === beats - 1.U
+                tag.row := issued.row
+                tag.column := issued.column
+                tag.route := location
+                offer.bits.RequestSourceID := tag.asUInt
+                val ret = buffered.bits.ReseponseSourceID.asTypeOf(tag)
+                pos.transpose := transpose
+                pos.sew := sew
+                pos.row := Mux(zero, issued.row, ret.row)
+                pos.column := Mux(zero, issued.column, ret.column)
+                tail := ret.last
+            } else {
+                require(location.getWidth <= 60)
+                offer.bits.RequestSourceID := location
+                val id = buffered.bits.ReseponseSourceID >> addrBits
+                val outer = Mux(zero, row, id(rowBits - 1, 0))
+                val k = Mux(zero, beat, id(rowBits + beatBits - 1, rowBits))
+                pos.fromMemory(outer, k, transpose, sew, outsideDataWidthByte)
+                tail := k === beats - 1.U
+            }
+            line.bits.mask := Mux(tail, tailMask, Fill(outsideDataWidthByte * 2, true.B))
             line.bits.data := Mux(zero, 0.U, buffered.bits.ReseponseData)
             val advance = offer.fire || (zero && line.fire)
             (offer, advance)
@@ -200,7 +241,9 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
         val base = UInt((MMUAddrWidth - beatShift).W)
         val serial = UInt(countBits.W)
     }
-    private val metadata = Module(new Queue(new Group, 2, pipe = true))
+    // Two slots cover one queued beat and one synchronous return. When full,
+    // consume the first beat before reissuing, keeping LLC ready off the SRAM.
+    private val metadata = Module(new Queue(new Group, 2, pipe = false))
     io.read.valid := state === issue && metadata.io.enq.ready
     metadata.io.enq.valid := state === issue && io.read.ready
     metadata.io.enq.bits.base := groupBase + (offset >> beatShift)

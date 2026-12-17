@@ -271,6 +271,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 
     // val SoureceIdSearchTable = VecInit(Seq.fill(SoureceMaxNum){RegInit(new AccLoadSourceId)})
     val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new AccLoadSourceId).getWidth.W)))
+    private val sourceIndexBits = log2Ceil(SoureceMaxNum)
 
     val MaxRequestIter = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W))
 
@@ -385,7 +386,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 
             when(Is_FullLoad)
             {
-                val tailTaskMask = UIntToOH(TailByteMask, outsideDataWidthByte + 1).asUInt - 1.U(outsideDataWidthByte.W)
+                val tailTaskMask = VecInit((0 until outsideDataWidthByte).map(i => i.U < TailByteMask)).asUInt
                 val fullTaskMask = Fill(outsideDataWidthByte, true.B)
                 val RequestBeatIsTail = HasTail && (CurrentLoaded_BlockTensor_N_Iter === (N_Beat_Count - 1.U))
 
@@ -424,7 +425,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     TableItem.MatrixRegBankId := RequestMatrixRegBankId
                     TableItem.MatrixRegAddr := Mux(IsLoadTranspose, RequestMatrixRegTransposeBaseAddr, RequestMatrixRegAddr)
                     TableItem.MatrixRegisTail := RequestBeatIsTail
-                    SoureceIdSearchTable(sourceId.bits) := TableItem.asUInt
+                    SoureceIdSearchTable(sourceId.bits(sourceIndexBits - 1, 0)) := TableItem.asUInt
 
                     val nextBeatBase = loadBeatBase + outsideDataWidthByte.U
                     val nextGroupBase = loadGroupBase + (ApplicationTensor_C_Stride_M << log2Ceil(Matrix_MN))
@@ -456,21 +457,19 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     }
                 }
 
-                val current_fill_fifo_full = WireInit(false.B)
-                when(ReadResponse.valid && !IsLoadTranspose)
-                {
-                    val sourceId = ReadResponse.bits.ReseponseSourceID
-                    val MatrixRegBankId = SoureceIdSearchTable(sourceId).asTypeOf(new AccLoadSourceId).MatrixRegBankId
-                    current_fill_fifo_full := Bank_Fill_Search_FIFO_Full(MatrixRegBankId)
+                // Resolve bank capacity in parallel with response arbitration.
+                // The late source ID selects one bit on the path back to the MMU.
+                val blocked = SoureceIdSearchTable.map { entry =>
+                    Bank_Fill_Search_FIFO_Full(entry.asTypeOf(new AccLoadSourceId).MatrixRegBankId)
                 }
-
-                ReadResponse.ready := MReg_Fill_Table_Not_Full && (IsLoadTranspose || !current_fill_fifo_full)
+                val responseId = ReadResponse.bits.ReseponseSourceID(sourceIndexBits - 1, 0)
+                val bankFull = Mux1H(UIntToOH(responseId), blocked)
+                ReadResponse.ready := MReg_Fill_Table_Not_Full && (!ReadResponse.valid || IsLoadTranspose || !bankFull)
                 // Receive a memory response.
                 // Map each in-flight source ID to its register bank and address.
                 // Use the response source ID to find the destination register bank and address.
                 when(ReadResponse.fire){
-                    val sourceId = ReadResponse.bits.ReseponseSourceID
-                    val searchEntry = SoureceIdSearchTable(sourceId).asTypeOf(new AccLoadSourceId)
+                    val searchEntry = SoureceIdSearchTable(responseId).asTypeOf(new AccLoadSourceId)
                     val MatrixRegBankId = searchEntry.MatrixRegBankId
                     val MatrixRegAddr = searchEntry.MatrixRegAddr
                     val ResponseData = ReadResponse.bits.ReseponseData
@@ -501,19 +500,21 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     when(MReg_Fill_Table_Not_Empty && io.ToMatrixRegIO.LoadReadWriteResponse(MatrixRegTaskType.WriteFromMemoryLoaderIndex)) {
                         val CurrentFIFOIndex = MReg_Fill_Table_Valid_Index
                         val remaining = MReg_Fill_Table_Time(CurrentFIFOIndex)
-                        val fillSlot = MAX_Fill_Times.U - remaining
+                        val fillSlot = if (MAX_Fill_Times <= 2) 0.U else MAX_Fill_Times.U - remaining
                         val col = MReg_Fill_Table_TransposeLane(CurrentFIFOIndex)
                         val words = MReg_Fill_Table(CurrentFIFOIndex).asTypeOf(
                             Vec(outsideDataWidthByte / ResultWidthByte, UInt(ResultWidth.W)))
                         val tail = MReg_Fill_Table_IsTail(CurrentFIFOIndex)
-                        val last = remaining <= 2.U || (tail && TailByteMask <= (fillSlot +& 2.U) * AccMatrixRegEntryByteSize.U)
+                        val last = if (MAX_Fill_Times <= 2) true.B else
+                            remaining <= 2.U || (tail && TailByteMask <= (fillSlot +& 2.U) * AccMatrixRegEntryByteSize.U)
                         Current_Fill_MReg_Time(0) := last.asUInt
                         for (slot <- 0 until (2 min MAX_Fill_Times); bank <- 0 until AccMatrixRegNBanks) {
                             val chunk = fillSlot + slot.U
                             val elem = (chunk * AccMatrixRegNBanks.U + bank.U)(log2Ceil(words.length) - 1, 0)
                             val valid = !tail || elem * ResultWidthByte.U < TailByteMask
                             val write = io.ToMatrixRegIO.WriteRequestToMatrixReg.WriteRequest(bank)(slot)
-                            val logical = MReg_Fill_Table_MReg_Addr(CurrentFIFOIndex) + chunk * (Tensor_MN / Matrix_MN).U
+                            // The base carries the column and an aligned block row.
+                            val logical = MReg_Fill_Table_MReg_Addr(CurrentFIFOIndex) | (chunk << log2Ceil(Tensor_MN / Matrix_MN))
                             write.BankAddr.bits := AccBlockLayout.remap(logical, Tensor_MN / Matrix_MN)
                             write.Data.bits := Fill(AccMatrixRegNBanks, words(elem))
                             write.ByteMask.bits := FillInterleaved(ResultWidthByte, UIntToOH(col, AccMatrixRegNBanks))
@@ -530,11 +531,14 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                             val CurrentFIFOIndex = Bank_Fill_Search_FIFO(i)(Bank_Fill_Search_FIFO_Tail(i))
                             when(io.ToMatrixRegIO.LoadReadWriteResponse(MatrixRegTaskType.WriteFromMemoryLoaderIndex) === true.B)
                             {
-                                val rowsThisCycle = Mux(MReg_Fill_Table_Time(CurrentFIFOIndex) > 1.U, 2.U, 1.U)
-                                Current_Fill_MReg_Time(i) := (MReg_Fill_Table_Time(CurrentFIFOIndex) <= 2.U).asUInt
+                                // A beat of at most two words drains in one grant. The bank
+                                // FIFO already identifies a complete, live entry in this case.
+                                val remaining = MReg_Fill_Table_Time(CurrentFIFOIndex)
+                                val lastPair = if (MAX_Fill_Times <= 2) true.B else remaining <= 2.U
+                                Current_Fill_MReg_Time(i) := lastPair.asUInt
                                 val MatrixRegWriteRequest = io.ToMatrixRegIO.WriteRequestToMatrixReg
                                 val FIFOData = WireInit((VecInit(Seq.fill(MAX_Fill_Times)(0.U((8*AccMatrixRegEntryByteSize).W)))))
-                                val fillSlot = MAX_Fill_Times.U - MReg_Fill_Table_Time(CurrentFIFOIndex)
+                                val fillSlot = MAX_Fill_Times.U - remaining
                                 val currentIsTail = MReg_Fill_Table_IsTail(CurrentFIFOIndex)
                                 val fullByteMask = Fill(AccMatrixRegEntryByteSize, true.B)
                                 val tailByteMaskVec = Wire(Vec(MAX_Fill_Times, UInt(AccMatrixRegEntryByteSize.W)))
@@ -545,11 +549,13 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                                 }
                                 FIFOData := MReg_Fill_Table(CurrentFIFOIndex).asTypeOf(FIFOData)
                                 for (lane <- 0 until 2) {
-                                    val laneValid = MReg_Fill_Table_Time(CurrentFIFOIndex) > lane.U
-                                    val laneSlot = if (MAX_Fill_Times == 1) 0.U else
-                                        Mux(laneValid, fillSlot + lane.U, 0.U)(log2Ceil(MAX_Fill_Times) - 1, 0)
+                                    val laneValid = if (MAX_Fill_Times <= 2) (lane < MAX_Fill_Times).B else remaining > lane.U
+                                    val laneSlot = if (MAX_Fill_Times <= 2) (lane % MAX_Fill_Times).U else
+                                        (fillSlot + lane.U)(log2Ceil(MAX_Fill_Times) - 1, 0)
                                     val write = MatrixRegWriteRequest.WriteRequest(i)(lane)
-                                    write.BankAddr.bits := AccBlockLayout.remap(MReg_Fill_Table_MReg_Addr(CurrentFIFOIndex) + laneSlot, Tensor_MN / Matrix_MN)
+                                    val base = MReg_Fill_Table_MReg_Addr(CurrentFIFOIndex)
+                                    val logical = if (Tensor_MN / Matrix_MN >= MAX_Fill_Times) base | laneSlot else base + laneSlot
+                                    write.BankAddr.bits := AccBlockLayout.remap(logical, Tensor_MN / Matrix_MN)
                                     write.BankAddr.valid := laneValid
                                     write.Data.bits := FIFOData(laneSlot)
                                     write.Data.valid := laneValid
@@ -557,8 +563,8 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                                     write.ByteMask.valid := laneValid
                                 }
 
-                                MReg_Fill_Table_Time(CurrentFIFOIndex) := MReg_Fill_Table_Time(CurrentFIFOIndex) - rowsThisCycle
-                                when(MReg_Fill_Table_Time(CurrentFIFOIndex) <= 2.U){
+                                MReg_Fill_Table_Time(CurrentFIFOIndex) := Mux(lastPair, 0.U, remaining - 2.U)
+                                when(lastPair){
                                     Bank_Fill_Search_FIFO_Tail(i) := WrapInc(Bank_Fill_Search_FIFO_Tail(i), AccLoader0ReadFromMemoryFIFODepth)
                                 }
 
