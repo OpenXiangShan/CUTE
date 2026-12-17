@@ -270,7 +270,7 @@ final case class CuteProfile(
   TrLoader0ReadFromMemoryFIFODepth: Int = 4,
   TrLoader1ReadFromMemoryFIFODepth: Int = 4,
   AccLoader0ReadFromMemoryFIFODepth: Int = 4,
-  TaskCtrlIssueWindowDepth: Int = 8,
+  TaskCtrlIssueWindowDepth: Int = 16,
   TrLoadResponseFifoDepth: Int = 2,
   AccLoader0FillQueueDepth: Int = 2,
   ResponseBridgeQueueDepth: Int = 8,
