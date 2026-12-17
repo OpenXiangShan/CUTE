@@ -72,17 +72,16 @@ jobs:
           umask 027
           # TestTop also writes auxiliary files relative to the CUTE checkout.
           mkdir -p build "$RUN_DIR"
-          exec > "$RUN_DIR/build.log" 2>&1
+          exec > >(tee "$RUN_DIR/build.log") 2>&1
           # Disable NEMU's local build-tracing commit in CI.
           make -C CUTE-Test nemu-ctrl git_commit=
           prefix=${RISCV_PREFIX:-riscv64-unknown-elf-}
           command -v "${prefix}as" >/dev/null || prefix=riscv64-linux-gnu-
-          make -C CUTE-Test nemu-ctrl-workload RISCV_PREFIX="$prefix"
-          make -C CUTE-Test CUTE_PATH="$GITHUB_WORKSPACE" CUTE_TEST_BUILD_TESTS=OFF configure
-          cmake --build CUTE-Test/build/cmake --target cute_nemu_ctrl_runner --parallel 16
-          cp CUTE-Test/build/cmake/cute_nemu_ctrl_runner \
+          make -C CUTE-Test/stimuli/workloads RISCV_PREFIX="$prefix"
+          make -C CUTE-Test CUTE_PATH="$GITHUB_WORKSPACE" BUILD_TESTING=OFF JOBS=16 build
+          cp CUTE-Test/build/verilator/cute_nemu_ctrl_runner \
              CUTE-Test/third_party/NEMU/build/riscv64-nemu-interpreter-so \
-             CUTE-Test/workloads/nemu_ctrl_smoke.bin "$RUN_DIR/"
+             CUTE-Test/build/workloads/nemu_ctrl_smoke.bin "$RUN_DIR/"
 
   test:
     name: Test (${{ matrix.case }})
@@ -102,6 +101,7 @@ jobs:
           CASE: ${{ matrix.case }}
         run: |
           umask 027
+          set -o pipefail
           result="$RUN_DIR/$CASE.tsv"
           : > "$result"
           install -m 700 "$RUN_DIR/cute_nemu_ctrl_runner" "$RUN_DIR/riscv64-nemu-interpreter-so" .
@@ -115,7 +115,7 @@ jobs:
           if ! timeout -k 10s 3m ./cute_nemu_ctrl_runner \
               --nemu-ctrl ./riscv64-nemu-interpreter-so \
               --workload "$workload" \
-              > "$RUN_DIR/$CASE.log" 2>&1; then
+              2>&1 | tee "$RUN_DIR/$CASE.log"; then
             status=FAIL
             echo "::error::$CASE failed"
           fi
