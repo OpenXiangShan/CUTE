@@ -66,16 +66,16 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     val ReadRequest = io.LoadLocalMMUIO.Request(0)
     val ReadResponse = io.LoadLocalMMUIO.Response(0)
 
-    val CurrentLoadMatrixRegId = RegInit(0.U(AccMatrixRegIdWidth.W))
-    val CurrentStoreMatrixRegId = RegInit(0.U(AccMatrixRegIdWidth.W))
+    val CurrentLoadMatrixRegId = Reg(UInt(AccMatrixRegIdWidth.W))
+    val CurrentStoreMatrixRegId = Reg(UInt(AccMatrixRegIdWidth.W))
     io.LoadMatrixRegId := CurrentLoadMatrixRegId
     io.StoreMatrixRegId := CurrentStoreMatrixRegId
 
-    val LoadPcReg = if (EnableDifftest) Some(RegInit(0.U(64.W))) else None
-    val StorePcReg = if (EnableDifftest) Some(RegInit(0.U(64.W))) else None
+    val LoadPcReg = if (EnableDifftest) Some(Reg(UInt(64.W))) else None
+    val StorePcReg = if (EnableDifftest) Some(Reg(UInt(64.W))) else None
 
-    val LoadCoreidReg = Option.when(EnableDifftest)(RegInit(0.U(8.W)))
-    val StoreCoreidReg = Option.when(EnableDifftest)(RegInit(0.U(8.W)))
+    val LoadCoreidReg = Option.when(EnableDifftest)(Reg(UInt(8.W)))
+    val StoreCoreidReg = Option.when(EnableDifftest)(Reg(UInt(8.W)))
 
     // Difftest interface
     if (EnableDifftest) {
@@ -144,10 +144,10 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         difftestStoreFinish.pc := StorePcReg.get
     }
 
-    val LoadMatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val LoadMatrixRegTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val StoreMatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val StoreMatrixRegTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val LoadMatrixRegTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val LoadMatrixRegTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val StoreMatrixRegTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val StoreMatrixRegTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Memory-read state machine, including pipeline draining.
     val s_load_idle :: s_load_init :: s_load_working :: s_load_end :: Nil = Enum(4)
@@ -163,10 +163,10 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     val loadGroupBase = Reg(UInt(MMUAddrWidth.W))
     val StoreTensorBlockBaseAddr = Reg(UInt(MMUAddrWidth.W))
 
-    val IsLoadConherent = RegInit(true.B)
-    val IsStoreConherent = RegInit(true.B)
-    val IsLoadTranspose = RegInit(false.B)
-    val IsStoreTranspose = RegInit(false.B)
+    val IsLoadConherent = Reg(Bool())
+    val IsStoreConherent = Reg(Bool())
+    val IsLoadTranspose = Reg(Bool())
+    val IsStoreTranspose = Reg(Bool())
 
     val HasScarhpadRead = WireInit(false.B)
     val HasScarhpadWrite = WireInit(false.B)
@@ -175,16 +175,16 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 
     val ApplicationTensor_C_Stride_M = Reg(UInt(MMUAddrWidth.W))
     val ApplicationTensor_D_Stride_M = Reg(UInt(MMUAddrWidth.W))
-    val HasTail = RegInit(false.B)
-    val TailByteMask = RegInit(0.U(log2Ceil(outsideDataWidthByte + 1).W))
-    val N_Beat_Count = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val HasTail = Reg(Bool())
+    val TailByteMask = Reg(UInt(log2Ceil(outsideDataWidthByte + 1).W))
+    val N_Beat_Count = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
-    val Is_ZeroLoad = RegInit(false.B)
-    val Is_FullLoad = RegInit(false.B)
-    val Is_RepeatRowLoad = RegInit(false.B)
-    val PrefetchTaskId = Option.when(EnableMatrixPrefetch)(RegInit(0.U(MatrixPrefetchTagCodec.taskIdWidth.W)))
-    val PrefetchStream = Option.when(EnableMatrixPrefetch)(RegInit(MatrixPrefetchStream.none))
-    val StoreTraceTag = Option.when(EnableMatrixPrefetch)(RegInit(0.U(MatrixPrefetchTagCodec.width.W)))
+    val Is_ZeroLoad = Reg(Bool())
+    val Is_FullLoad = Reg(Bool())
+    val Is_RepeatRowLoad = Reg(Bool())
+    val PrefetchTaskId = Option.when(EnableMatrixPrefetch)(Reg(UInt(MatrixPrefetchTagCodec.taskIdWidth.W)))
+    val PrefetchStream = Option.when(EnableMatrixPrefetch)(Reg(chiselTypeOf(MatrixPrefetchStream.none)))
+    val StoreTraceTag = Option.when(EnableMatrixPrefetch)(Reg(UInt(MatrixPrefetchTagCodec.width.W)))
 
     val C_DataWidth = RegInit(0.U(ElementDataType.DataTypeBitWidth.W))
     val loadTaskIdle = memoryload_state === s_load_idle
@@ -261,10 +261,10 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     // Issue and receive data in s_load_working.
     // Complete the transfer in s_load_end.
     // Completed memory beats for full load, completed register writes for zero load.
-    val TotalLoadSize = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))
-    val TotalRequestSize = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W)) // Total number of memory requests issued.
-    val CurrentLoaded_BlockTensor_M_Iter = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val CurrentLoaded_BlockTensor_N_Iter = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val TotalLoadSize = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W))
+    val TotalRequestSize = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W)) // Total number of memory requests issued.
+    val CurrentLoaded_BlockTensor_M_Iter = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val CurrentLoaded_BlockTensor_N_Iter = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Map each in-flight source ID to its register bank and address.
     // This is a register table indexed by source ID.
@@ -272,7 +272,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     // val SoureceIdSearchTable = VecInit(Seq.fill(SoureceMaxNum){RegInit(new AccLoadSourceId)})
     val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new AccLoadSourceId).getWidth.W)))
 
-    val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*Tensor_MN)).W))
+    val MaxRequestIter = Reg(UInt(log2Ceil(Tensor_MN * Tensor_MN).W))
 
     // Memory-response fill FIFO.
     // The fill FIFO buffers up to AccLoader0ReadFromMemoryFIFODepth responses.
@@ -289,7 +289,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     val MReg_Fill_Table = Reg(Vec(AccLoader0ReadFromMemoryFIFODepth, UInt(outsideDataWidth.W)))
     val MReg_Fill_Table_MReg_Addr = Reg(Vec(AccLoader0ReadFromMemoryFIFODepth, UInt(log2Ceil(AccMatrixRegBankNEntries).W))) // Scratchpad address associated with the LLC response.
     val MReg_Fill_Table_TransposeLane = Reg(Vec(AccLoader0ReadFromMemoryFIFODepth, UInt(log2Ceil(AccMatrixRegNBanks).W)))
-    val MReg_Fill_Table_Time = RegInit((VecInit(Seq.fill(AccLoader0ReadFromMemoryFIFODepth)(0.U((log2Ceil(outsideDataWidthByte/AccMatrixRegEntryByteSize)+1).W)))))// Remaining fill cycles for this response; release the entry when finished.
+    val MReg_Fill_Table_Time = Reg(Vec(AccLoader0ReadFromMemoryFIFODepth, UInt((log2Ceil(outsideDataWidthByte / AccMatrixRegEntryByteSize) + 1).W))) // Remaining fill cycles for this response; release the entry when finished.
     val MReg_Fill_Table_IsTail = Reg(Vec(AccLoader0ReadFromMemoryFIFODepth, Bool()))
     val MReg_Fill_Table_Free = MReg_Fill_Table_Time.map(_ === 0.U)// Whether this FIFO entry can accept data.
     val MReg_Fill_Table_Valid = MReg_Fill_Table_Time.map(_ =/= 0.U)// Whether this FIFO entry contains valid data.
@@ -308,8 +308,8 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
     val Repeat_Fill_Request_Infight = RegInit(0.U(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W))// Track in-flight requests so their multi-cycle fills cannot overrun the available entries.
 
     val Bank_Fill_Search_FIFO = Reg(Vec(AccMatrixRegNBanks, Vec(AccLoader0ReadFromMemoryFIFODepth, UInt(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W)))) // Per-bank queue of fill-entry indices.
-    val Bank_Fill_Search_FIFO_Head = RegInit((VecInit(Seq.fill(AccMatrixRegNBanks)(0.U(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W)))))// Tail of the fill-entry queue targeting scratchpad bank x.
-    val Bank_Fill_Search_FIFO_Tail = RegInit((VecInit(Seq.fill(AccMatrixRegNBanks)(0.U(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W)))))
+    val Bank_Fill_Search_FIFO_Head = Reg(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W))) // Tail of the fill-entry queue targeting scratchpad bank x.
+    val Bank_Fill_Search_FIFO_Tail = Reg(Vec(AccMatrixRegNBanks, UInt(log2Ceil(AccLoader0ReadFromMemoryFIFODepth).W)))
     val Bank_Fill_Search_FIFO_Full = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
     val Bank_Fill_Search_FIFO_Empty = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(true.B)))
     val Bank_Fill_Valid = Bank_Fill_Search_FIFO_Head.zip(Bank_Fill_Search_FIFO_Tail).map{case (h,t) => h =/= t}// Whether each bank has a pending scratchpad write.
@@ -320,7 +320,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         Bank_Fill_Search_FIFO_Empty(i) := Bank_Fill_Search_FIFO_Head(i) === Bank_Fill_Search_FIFO_Tail(i)// This bank has no pending scratchpad write.
     }
 
-    val Request_M_Iter_Time = RegInit(0.U(log2Ceil(Matrix_MN).W))
+    val Request_M_Iter_Time = Reg(UInt(log2Ceil(Matrix_MN).W))
     // val Fill_N_Iter_Time = RegInit(0.U(log2Ceil(Tensor_MN).W))
     // Memory-read requests.
     switch(memoryload_state) {
@@ -801,9 +801,9 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
         groups.io.enq.bits := payload
         assert(!groups.io.enq.valid || groups.io.enq.ready)
         space.foreach(_ := (groups.io.count +& groups.io.enq.valid < 2.U))
-        val lane = RegInit(0.U((log2Ceil(banks) max 1).W))
-        val sendRow = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-        val sendBeat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+        val lane = Reg(UInt((log2Ceil(banks) max 1).W))
+        val sendRow = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+        val sendBeat = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
         val last = lane === (banks - 1).U || sendRow + lane === rows - 1.U
         request(0, lane, groups.io.deq.bits(lane), groups.io.deq.valid, sendRow + lane, sendBeat, sentCount)
         groups.io.deq.ready := memory.Request(0).fire && last
@@ -882,9 +882,9 @@ trait AccStorePath { this: CuteModule =>
         val readBank = Wire(Vec(banks, Bool()))
         // Cursor zero also walks the joint path. Sending a queued beat has its own cursor below.
         val cursors = (0 until (if (legacy) 1 else banks)).map { bank =>
-            val row = RegInit(bank.U(MatrixRegMaxTensorDimBitSize.W))
-            val beat = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-            val phase = RegInit(0.U((log2Ceil(phases) max 1).W))
+            val row = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+            val beat = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+            val phase = Reg(UInt((log2Ceil(phases) max 1).W))
             val last = phase === (phases - 1).U
             val step = readBank(bank) && ((bank == 0).B || !joint)
             when(init) {
@@ -954,8 +954,8 @@ trait AccStorePath { this: CuteModule =>
             }
         }
 
-        val sentCount = RegInit(0.U(countWidth.W))
-        val ackCount = RegInit(0.U(countWidth.W))
+        val sentCount = Reg(UInt(countWidth.W))
+        val ackCount = Reg(UInt(countWidth.W))
         val total = rows * beats
         def request(port: Int, lane: UInt, data: UInt, valid: Bool, row: UInt, colBeat: UInt, serial: UInt): Unit = {
             val req = memory.Request(port)
