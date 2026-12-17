@@ -37,12 +37,12 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     // Compute state machine, including pipeline drain.
     val s_cal_idle :: s_cal_init :: s_cal_working :: s_cal_end :: Nil = Enum(4)
     val calculate_state = RegInit(s_cal_idle)
-    val MatrixRegWorkingTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_K = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_K = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
-    val computeType = RegInit(MteComputeType.ComputeTypeUndef)
-    val sliceid = RegInit(0.U(log2Ceil(ABScaleNSlices).W))
+    val computeType = Reg(chiselTypeOf(MteComputeType.ComputeTypeUndef))
+    val sliceid = Reg(UInt(log2Ceil(ABScaleNSlices).W))
 
     val CurrentSpadId = RegInit(0.U(1.W))
     io.SpadId := CurrentSpadId
@@ -86,9 +86,9 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     // The register contains Tensor_M * Tensor_K vectors of ReduceWidth bits.
     // Supply Matrix_MN vectors to TE, each containing Matrix_N * ReduceWidth bits.
     // Supply K before M; repeat each K group for Tensor_N / Matrix_N column groups, then advance M.
-    val M_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val N_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val K_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Division by a power of two becomes a hardware shift.
     // Matrix_MN is a power of two, so division becomes a shift without a divider.
@@ -99,19 +99,19 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
     val Max_Caculate_Iter = M_IteratorMax * N_IteratorMax * K_IteratorMax   // Total iteration count.
 
     // Count matrix-register read requests.
-    val AVectorCount = RegInit(0.U(32.W))// Number of iterations completed by the current compute task.
-    val ARequestVectorCount = RegInit(0.U(32.W))// Number of iterations completed by the current compute task.
+    val AVectorCount = Reg(UInt(32.W))// Number of iterations completed by the current compute task.
+    val ARequestVectorCount = Reg(UInt(32.W))// Number of iterations completed by the current compute task.
 
     val MatrixRegRequestBankAddr = io.FromMatrixRegIO.BankAddr  // Addresses requested from the matrix register.
     MatrixRegRequestBankAddr.bits := 0.U.asTypeOf(MatrixRegRequestBankAddr.bits)        // Initialize every address to zero.
     MatrixRegRequestBankAddr.valid := false.B                                           // Invalid by default.
     val MatrixRegData = io.FromMatrixRegIO.Data // Matrix-register read data arrives one cycle after the request.
 
-    val MatrixRegDataHoldReg = RegInit(VecInit(Seq.fill(ABScaleNSlices)(0.U((ScaleWidth * ReduceGroupSize).W)))) // Hold matrix-register data across MTE stalls to avoid rereading it.
+    val MatrixRegDataHoldReg = Reg(Vec(ABScaleNSlices, UInt((ScaleWidth * ReduceGroupSize).W))) // Hold matrix-register data across MTE stalls to avoid rereading it.
     // val MatrixRegDataHoldReg = RegInit(0.U.asTypeOf(MatrixRegData.bits)) // Hold data across MTE stalls.
     val MatrixRegDataHoldValid = RegInit(false.B) // Hold matrix-register data across MTE stalls to avoid rereading it.
 
-    val bit_index = RegInit(VecInit(Seq.fill(Matrix_MN)(0.U(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W))))
+    val bit_index = Reg(Vec(Matrix_MN, UInt(log2Ceil(Matrix_MN * ReduceGroupSize * ScaleWidth).W)))
 
     // Initialize when the task is active and the compute state machine is in init.
     when(state === s_mm_task){
@@ -122,9 +122,7 @@ class AScaleController(implicit p: Parameters) extends CuteModule{
             K_Iterator := 0.U
             AVectorCount := 0.U
             ARequestVectorCount := 0.U
-            MatrixRegDataHoldReg := 0.U.asTypeOf(MatrixRegDataHoldReg)
             MatrixRegDataHoldValid := false.B
-            sliceid := 0.U
             // Stage 1: initialization is complete; start supplying operands.
             calculate_state := s_cal_working
         }.elsewhen(calculate_state === s_cal_working){

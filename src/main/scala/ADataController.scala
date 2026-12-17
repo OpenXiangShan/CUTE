@@ -34,7 +34,7 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     io.ConfigInfo.MicroTaskEndValid := false.B
 
     val ConfigInfo = io.ConfigInfo
-    val CurrentMatrixRegId = RegInit(0.U(TrMatrixRegIdWidth.W))
+    val CurrentMatrixRegId = Reg(UInt(TrMatrixRegIdWidth.W))
     io.MatrixRegId := CurrentMatrixRegId
 
     // Task state machine.
@@ -44,9 +44,9 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     // Compute state machine, including pipeline drain.
     val s_cal_idle :: s_cal_init :: s_cal_working :: s_cal_end :: Nil = Enum(4)
     val calculate_state = RegInit(s_cal_idle)
-    val MatrixRegWorkingTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_K = RegInit(0.U(cuteParams.mmaKGroupCountWidth.W))
+    val MatrixRegWorkingTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_K = Reg(UInt(cuteParams.mmaKGroupCountWidth.W))
 
     assert(io.ComputeGo === io.VectorA.ready)
 
@@ -103,9 +103,9 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     // The register contains Tensor_M * Tensor_K vectors of ReduceWidth bits.
     // Supply Matrix_M vectors to TE, each containing Matrix_N * ReduceWidth bits.
     // Supply K before M; repeat each K group for Tensor_N / Matrix_N column groups, then advance M.
-    val M_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val N_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val K_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Division by a power of two becomes a hardware shift.
     // Matrix_M is a power of two, so division becomes a shift without a divider.
@@ -120,8 +120,8 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     }
 
     // Count matrix-register read requests.
-    val AVectorCount = RegInit(0.U(cuteParams.mmaIterationCountWidth.W))
-    val ARequestVectorCount = RegInit(0.U(cuteParams.mmaIterationCountWidth.W))
+    val AVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
+    val ARequestVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
 
     val MatrixRegRequestBankAddr = io.FromMatrixRegIO.BankAddr  // Addresses requested from the matrix register.
     MatrixRegRequestBankAddr.bits := DontCare
