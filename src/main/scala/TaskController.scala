@@ -521,16 +521,12 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     PriorityEncoderOH(readyBySlot.asUInt))
   val releaseHoldValid = RegInit(false.B)
   val releaseHoldSlotIdx = RegInit(0.U(SlotIdxWidth.W))
-  val issueSlotIdx = WireInit(0.U(SlotIdxWidth.W))
-  when(releaseHoldValid) {
-    issueSlotIdx := releaseHoldSlotIdx
-  }.elsewhen(normalIssueFound) {
-    issueSlotIdx := OHToUInt(issueSlotOH)
-  }
-
+  val grantOH = Mux(releaseHoldValid, slotOH(releaseHoldSlotIdx), issueSlotOH)
   val issueFound = releaseHoldValid || normalIssueFound
-  val issueSlot = slots(issueSlotIdx)
-  val issuePayload = slotPayloads(issueSlotIdx)
+  val issueSlotIdx = OHToUInt(grantOH)
+  // A valid grant selects exactly one slot, preserving its opKind encoding.
+  val issueSlot = suppressEnumCastWarning { Mux1H(grantOH, slots) }
+  val issuePayload = Mux1H(grantOH, slotPayloads)
   val issueSelectedIsRelease = issueFound && issueSlot.opKind === TaskCtrlOpKind.Release
   val selectedRelease = issuePayload.ctrl.data.asTypeOf(new AmuReleaseIO)
   io.ygjkctrl.mrelease.valid := issueSelectedIsRelease
