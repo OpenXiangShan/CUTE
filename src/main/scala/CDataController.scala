@@ -47,7 +47,7 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     // val MatrixRegChosen = io.FromMatrixRegIO.Chosen
 
     val ConfigInfo = io.ConfigInfo
-    val CurrentMatrixRegId = RegInit(0.U(AccMatrixRegIdWidth.W))
+    val CurrentMatrixRegId = Reg(UInt(AccMatrixRegIdWidth.W))
     io.MatrixRegId := CurrentMatrixRegId
 
     // Task state machine: visit banks in order and return their data.
@@ -57,17 +57,17 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     // Compute state machine, including pipeline drain.
     val s_cal_idle :: s_cal_init :: s_cal_working :: s_cal_end :: Nil = Enum(4)
     val calculate_state = RegInit(s_cal_idle)
-    val MatrixRegWorkingTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_N = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegWorkingTensor_K = RegInit(0.U(cuteParams.mmaKGroupCountWidth.W))
+    val MatrixRegWorkingTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_N = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegWorkingTensor_K = Reg(UInt(cuteParams.mmaKGroupCountWidth.W))
     
 
-    val Is_Transpose                        = RegInit(false.B)      // Whether the task requires a transpose.
-    val Is_AfterOps_Tile                    = RegInit(false.B)      // Whether this tile requires after-operations, including transpose.
+    val Is_Transpose                        = Reg(Bool())           // Whether the task requires a transpose.
+    val Is_AfterOps_Tile                    = Reg(Bool())           // Whether this tile requires after-operations, including transpose.
     val Is_Reorder_Only_Ops                 = RegInit(false.B)      // Reorder data without computation.
     val Is_EasyScale_Only_Ops               = RegInit(false.B)      // Apply simple scaling without additional after-operations.
     val Is_VecFIFO_Ops                      = RegInit(false.B)      // Whether VecFIFO participates in this task.
-    val D_Datatype                          = RegInit(0.U(ElementDataType.DataTypeBitWidth.W))     // Data type: 0=int8, 1=int16, 2=int32, 3=fp16.
+    val D_Datatype                          = Reg(UInt(ElementDataType.DataTypeBitWidth.W))     // Data type: 0=int8, 1=int16, 2=int32, 3=fp16.
 
 
     assert(io.ComputeGo === io.Matrix_C.ready, "CDC: ComputeGo and Matrix_C.ready should be the same!")
@@ -121,16 +121,16 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     // The register contains Tensor_M * Tensor_K vectors of ReduceWidth bits.
     // Supply Matrix_M vectors to TE, each containing Matrix_N * ReduceWidth bits.
     // Supply K before M; repeat each K group for Tensor_N / Matrix_N column groups, then advance M.
-    val M_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val N_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val K_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     // Write back compute results.
-    val addr_Iterator = RegInit(0.U(32.W)) // Address iterator.
-    val result_K_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val addr_Iterator = Reg(UInt(32.W)) // Address iterator.
+    val result_K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
-    val Store_M_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val Store_N_Iterator = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val Store_M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val Store_N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     val M_IteratorMax = MatrixRegWorkingTensor_M >> log2Ceil(Matrix_MN)
     val N_IteratorMax = MatrixRegWorkingTensor_N >> log2Ceil(Matrix_MN)
@@ -142,8 +142,8 @@ class CDataController(implicit p: Parameters) extends CuteModule{
 
     val Max_Store_Iter   = (MatrixRegWorkingTensor_M * MatrixRegWorkingTensor_N * D_Datatype) / (ResultWidthByte*Matrix_MN*Matrix_MN).U
 
-    val CVectorCount = RegInit(0.U(cuteParams.mmaIterationCountWidth.W))
-    val DVectorCount = RegInit(0.U(cuteParams.mmaIterationCountWidth.W))
+    val CVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
+    val DVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
     // Matrix-register read requests.
     val ReadRequest = WireInit(false.B)
     val WriteRequset = WireInit(false.B)
@@ -309,8 +309,8 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     }
     
     if (EnableDifftest) {
-        val pcReg = RegInit(0.U(64.W))
-        val coreidReg = RegInit(0.U(8.W))
+        val pcReg = Reg(UInt(64.W))
+        val coreidReg = Reg(UInt(8.W))
         when (io.ConfigInfo.MicroTaskValid && io.ConfigInfo.MicroTaskReady) {
           pcReg := io.ConfigInfo.pc.get
           coreidReg := io.ConfigInfo.coreid.get

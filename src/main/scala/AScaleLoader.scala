@@ -43,15 +43,15 @@ class AScaleLoader(implicit p: Parameters) extends CuteModule{
 
     val ConfigInfo = io.ConfigInfo
 
-    val computeType = RegInit(MteComputeType.ComputeTypeUndef)
+    val computeType = Reg(chiselTypeOf(MteComputeType.ComputeTypeUndef))
 
-    val MatrixRegTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegTensor_K = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegTensor_M = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
+    val MatrixRegTensor_K = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     val Scale_A_BaseVaddr = RegInit(0.U(MMUAddrWidth.W))
 
 
-    val MemoryRequestSize = RegInit(0.U((log2Ceil(Tensor_MN*ReduceGroupSize*ReduceWidthByte)+1).W))
+    val MemoryRequestSize = Reg(UInt((log2Ceil(Tensor_MN * ReduceGroupSize * ReduceWidthByte) + 1).W))
 
     
     // Task state machine.
@@ -64,7 +64,7 @@ class AScaleLoader(implicit p: Parameters) extends CuteModule{
     val memoryload_state = RegInit(s_load_idle)
     val Tensor_Block_BaseAddr = Reg(UInt(MMUAddrWidth.W)) // Base address of the current tensor block.
 
-    val Conherent = RegInit(true.B) // Coherent-access flag supplied by TaskController.
+    val Conherent = Reg(Bool()) // Coherent-access flag supplied by TaskController.
 
     val CurrentSpadId = RegInit(0.U(1.W))
     io.SpadId := CurrentSpadId
@@ -118,7 +118,7 @@ class AScaleLoader(implicit p: Parameters) extends CuteModule{
     // Initialize registers in s_load_init.
     // Issue and receive data in s_load_working.
     // Complete the transfer in s_load_end.
-    val TotalLoadSize = RegInit(0.U((log2Ceil(Tensor_MN*ReduceGroupSize*ReduceWidthByte)+1).W)) // Total amount of data loaded.
+    val TotalLoadSize = Reg(UInt((log2Ceil(Tensor_MN * ReduceGroupSize * ReduceWidthByte) + 1).W)) // Total amount of data loaded.
     val CurrentLoaded_BlockTensor_M = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     val CurrentLoaded_BlockTensor_K = RegInit(0.U(MatrixRegMaxTensorDimBitSize.W))
     
@@ -129,8 +129,8 @@ class AScaleLoader(implicit p: Parameters) extends CuteModule{
     // This is a register table indexed by source ID.
     
     // val SoureceIdSearchTable = VecInit(Seq.fill(SoureceMaxNum){RegInit(new BScaleSourceIdSearch)})
-    val SoureceIdSearchTable = RegInit(VecInit(Seq.fill(SoureceMaxNum)(0.U((new AScaleSourceIdSearch).getWidth.W))))
-    val MaxRequestIter = RegInit(0.U((log2Ceil(Tensor_MN*ReduceGroupSize*ReduceWidthByte)).W))
+    val SoureceIdSearchTable = Reg(Vec(SoureceMaxNum, UInt((new AScaleSourceIdSearch).getWidth.W)))
+    val MaxRequestIter = Reg(UInt(log2Ceil(Tensor_MN * ReduceGroupSize * ReduceWidthByte).W))
 
     
     val Request = io.LocalMMUIO.Request(0)  // TODO: Support multiple channels for AScaleLoader
