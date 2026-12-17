@@ -54,7 +54,7 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
     private val tailMask = RegEnable(Mux(cfg.Tensor.HasTail && !cfg.LoadTaskInfo.Is_ZeroLoad,
         VecInit((0 until outsideDataWidthByte * 2).map(i => i.U < tailLength)).asUInt, Fill(outsideDataWidthByte * 2, true.B)), accept)
     io.MatrixRegId := RegEnable(cfg.MatrixRegId, accept)
-    private val remaining = RegInit(0.U(countBits.W))
+    private val remaining = Reg(UInt(countBits.W))
     private val acceptedLines = PopCount(io.lines.map(_.fire))
     when (accept) {
         remaining := taskRows * taskBeats
@@ -71,8 +71,8 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
     // Each backend supplies its memory traversal. Both use the same response tags,
     // tail masks, zero generation and completion count.
     protected class Lane(val i: Int) {
-        val row = RegInit(i.U(rowBits.W))
-        val beat = RegInit(0.U(beatBits.W))
+        val row = Reg(UInt(rowBits.W))
+        val beat = Reg(UInt(beatBits.W))
         when (accept) { row := i.U; beat := 0.U }
 
         def issue(memoryRow: UInt): (DecoupledIO[MMURequestIO], Bool) = {
@@ -187,11 +187,11 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
     private val countBits = log2Ceil(Tensor_MN * Tensor_K / outsideDataWidthByte + 1)
     private val rowBits = log2Ceil((Tensor_MN max (Tensor_K * 2)) + 1)
     private val byteBits = log2Ceil(((Tensor_MN * 4) max Tensor_K) + 1)
-    private val row = RegInit(0.U(rowBits.W))
-    private val offset = RegInit(0.U(byteBits.W))
+    private val row = Reg(UInt(rowBits.W))
+    private val offset = Reg(UInt(byteBits.W))
     private val groupBase = Reg(UInt((MMUAddrWidth - beatShift).W))
     private val stride = command.stride >> beatShift
-    private val serial = RegInit(0.U(countBits.W))
+    private val serial = Reg(UInt(countBits.W))
     private val outstanding = RegInit(0.U(countBits.W))
     private val memoryRows = Mux(command.transpose, command.columns, command.rows)
     private val rowBytes = TrElementWidth.rowBytes(Mux(command.transpose, command.rows, command.columns), command.widths)
