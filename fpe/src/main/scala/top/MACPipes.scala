@@ -637,13 +637,13 @@ class FReduceMACPipe5(implicit p: Parameters) extends CuteFpeModule {
     val negative = low13 < 0.S
     val magnitude = FpeArithmetic.truncU(Mux(negative, (-low13).asUInt, low13.asUInt), 13)
     val mxIntBlockSig = magnitude << 31
-    val blockSig = if (cuteFpeConfig.enableFp4withsf) {
-      val scaled = if (cuteFpeConfig.enableNvfp4Fp32) io.in.scaleSig(index) * magnitude
-                   else magnitude << 6
-      Mux(io.in.mxInt4, mxIntBlockSig, scaled << 27)
-    } else mxIntBlockSig
-    val aligned = (blockSig >> io.in.blockShift(index)).zext
-    io.out.blockSigAfterShift(index) := Mux(negative, -aligned, aligned)
+    val blockShift = io.in.blockShift(index)
+    val mxIntAligned = (mxIntBlockSig >> blockShift).zext
+    val scale = Cat(0.U(1.W), io.in.scaleSig(index)).asSInt
+    val signedProduct = FpeArithmetic.truncS(low13 * scale, 21)
+    io.out.blockSigAfterShift(index) := Mux(negative, -mxIntAligned, mxIntAligned)
+    io.out.scaledBlockProduct(index) := signedProduct
+    io.out.blockShift(index) := blockShift
   }
   io.out.blockMax := io.in.blockMax
   io.out.nvcShift := io.in.nvcShift
@@ -654,6 +654,7 @@ class FReduceMACPipe5(implicit p: Parameters) extends CuteFpeModule {
   io.out.nInf := io.in.nInf
   io.out.cSig := io.in.cSig
   io.out.cSign := io.in.cSign
+  io.out.mxInt4Block := io.in.mxInt4
   io.out.mxIntFp4 := io.in.mxNvFp4 || io.in.mxInt4
   io.out.intResult := io.in.int8 || io.in.int4
 }
@@ -681,7 +682,24 @@ class FReduceMACPipe6(implicit p: Parameters) extends CuteFpeModule {
   val intSum = FpeArithmetic.sumS(io.in.signAfterAdd1.toSeq :+ io.in.cSig.asSInt, fp8Width)
   val fpSum = FpeArithmetic.truncS(fp8Sum +& fp8CSig, fp8Width)
   val nvSigWidth = io.out.nvMxFp4Sig.getWidth
-  val blockSum = FpeArithmetic.sumS(io.in.blockSigAfterShift.toSeq, nvSigWidth)
+  val blockSigWidth = FpeArithmetic.fp4BlockMagnitudeBits + 1
+  val scaledBlockSigs = (0 until p4Add0OutNum).map { index =>
+    val product = io.in.scaledBlockProduct(index)
+    val blockShift = io.in.blockShift(index)
+    val leftShift = Mux(blockShift <= 27.U, 27.U(5.W) - blockShift(4, 0), 0.U(5.W))
+    val leftAligned = FpeArithmetic.truncS(product << leftShift, blockSigWidth)
+    val rightShift = blockShift - 27.U
+    val rightAligned = product >> rightShift
+    val discarded = VecInit((0 until 21).map { bit =>
+      rightShift > bit.U && product(bit)
+    }).asUInt.orR
+    val roundTowardZero = product < 0.S && discarded
+    val correctedRight = FpeArithmetic.truncS(
+      rightAligned + Mux(roundTowardZero, 1.S(21.W), 0.S(21.W)), blockSigWidth)
+    val scaledBlockSig = Mux(blockShift <= 27.U, leftAligned, correctedRight)
+    Mux(io.in.mxInt4Block, io.in.blockSigAfterShift(index), scaledBlockSig)
+  }
+  val blockSum = FpeArithmetic.sumS(scaledBlockSigs, nvSigWidth)
 
   io.out := 0.U.asTypeOf(io.out)
   io.out.signFp8 := Mux(io.in.intResult, intSum, fpSum)

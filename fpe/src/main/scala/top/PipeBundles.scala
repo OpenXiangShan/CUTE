@@ -152,6 +152,9 @@ class FPipe5Result(implicit p: Parameters) extends CuteFpeBundle {
 
   val signAfterAdd1 = Vec(2, SInt(add1Width.W))
   val blockSigAfterShift = Vec(p4Add0OutNum, SInt(blockSigWidth.W))
+  val scaledBlockProduct = Vec(p4Add0OutNum, SInt(21.W))
+  val blockShift = Vec(p4Add0OutNum, UInt(6.W))
+  val mxInt4Block = Bool()
   val blockMax = SInt(10.W)
   val nvcShift = UInt(6.W)
   val eMax = SInt(10.W)
