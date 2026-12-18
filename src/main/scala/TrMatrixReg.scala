@@ -159,7 +159,8 @@ private[cute] class TrLineWrite(rows: Int, rowBytes: Int, beatBytes: Int = 64) e
   * logical positions or access other banks.
   */
 private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, lanes: Int,
-    bankedInputs: Boolean = false, beatBytes: Int = 64, registerWrites: Boolean = false) extends Module {
+    bankedInputs: Boolean = false, beatBytes: Int = 64, registerWrites: Boolean = false,
+    singleTask: Boolean = false) extends Module {
     require(Set(1, 2, 4, 8)(lanes))
     private val layout = new TrXorLayout(rows, rowBytes, m, d, beatBytes)
     val io = IO(new Bundle {
@@ -189,14 +190,38 @@ private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, 
     private val data = scatterHeads(4, gate = lanes > 1)(_.data)
     private val masks = scatterHeads(1, gate = true)(_.mask)
 
-    private val selected = if (lanes == 1) Seq(io.heads.head.valid) else {
-        val rr = Module(new RRArbiter(Bool(), lanes))
-        for ((in, head) <- rr.io.in.zip(io.heads)) {
-            in.valid := head.valid
-            in.bits := false.B
+    // With one beat per TR row, horizontal lines touch every bank at row[6:3].
+    // A vertical line of n nibbles/element touches exactly the banks whose low
+    // log2(n) bits match the XOR origin. Within that set its word address is
+    // Reverse(bank ^ column[6:3]), since the first row is beat-aligned.
+    private def alignedGrants(first: UInt): Seq[Bool] = {
+        val positions = io.heads.map(_.bits.position)
+        val valid = VecInit(io.heads.map(_.valid)).asUInt
+        val groups = positions.zipWithIndex.map { case (pos, i) =>
+            val mask = TrElementWidth.select(pos.sew)(e => (e / 4 - 1).U(3.W))
+            when (io.heads(i).valid) {
+                assert(Mux(pos.transpose, (Reverse(pos.row(6, 3)) & ~mask.pad(4)) === 0.U,
+                    pos.column === 0.U))
+                assert(TrElementWidth.formats.map { case (fmt, _) => pos.sew === fmt }.reduce(_ || _))
+            }
+            Mux(pos.transpose, layout.bank(pos.row, pos.column)(2, 0) & mask, 0.U)
         }
-        rr.io.out.ready := io.enable
-        val first = UIntToOH(rr.io.chosen, lanes)
+        val words = positions.map(pos => Mux(pos.transpose, pos.column(6, 3), pos.row(6, 3)))
+        val peers = groups.map(group => VecInit(groups.map(_ === group)).asUInt)
+
+        // The RR winner leads its set. Each disjoint set independently takes
+        // its lowest valid lane, matching the original greedy traversal.
+        val leaders = VecInit(io.heads.indices.map { i =>
+            val earlier = valid & ((1 << i) - 1).U(lanes.W)
+            valid(i) && (first(i) || !(peers(i) & (first | earlier)).orR)
+        }).asUInt
+        io.heads.indices.map { i =>
+            val sameWord = VecInit(words.map(_ === words(i))).asUInt
+            valid(i) && (peers(i) & leaders & sameWord).orR
+        }
+    }
+
+    private def greedyGrants(first: UInt): Seq[Bool] = {
         val conflicts = (for {
             i <- 0 until lanes
             j <- 0 until i
@@ -220,6 +245,22 @@ private[cute] class TrLineWriteRouter(rows: Int, rowBytes: Int, m: Int, d: Int, 
             val earlier = chosen.zipWithIndex.map { case (grant, j) => grant && clash(j) }
             chosen :+ (io.heads(i).valid && !(clash & first).orR && !earlier.foldLeft(false.B)(_ || _))
         }
+    }
+
+    private val selected = if (lanes == 1) Seq(io.heads.head.valid) else {
+        val rr = Module(new RRArbiter(Bool(), lanes))
+        for ((in, head) <- rr.io.in.zip(io.heads)) {
+            in.valid := head.valid
+            in.bits := false.B
+        }
+        rr.io.out.ready := io.enable
+        val first = UIntToOH(rr.io.chosen, lanes)
+        if (singleTask && bankedInputs && rows == 128 && rowBytes == 64 && beatBytes == 64 && layout.banks == 16) {
+            val grants = alignedGrants(first)
+            assert(VecInit(grants).asUInt === VecInit(greedyGrants(first)).asUInt,
+                "TR grouped grants must match per-bank conflict arbitration")
+            grants
+        } else greedyGrants(first)
     }
 
     for ((head, grant) <- io.heads.zip(selected)) head.ready := io.enable && grant

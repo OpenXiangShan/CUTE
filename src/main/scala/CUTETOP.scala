@@ -796,7 +796,8 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     val writeRouters = trLoaders.map { loader =>
         val lanes = loader.io.lines.length
         val w = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, lanes,
-            bankedInputs = lanes == 8, beatBytes = outsideDataWidthByte, registerWrites = FramedMemoryIssue))
+            bankedInputs = lanes == 8, beatBytes = outsideDataWidthByte, registerWrites = FramedMemoryIssue,
+            singleTask = FramedMemoryIssue))
         w.io.heads <> loader.io.lines
         w.io.enable := true.B
         w
