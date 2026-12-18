@@ -56,16 +56,13 @@ class TransposeLoaderIntegrationHarness(zeroCommands: Boolean = false)(implicit 
   tc.io.CDC_MicroTask_Config.MicroTaskReady := true.B
   tc.io.CDC_MicroTask_Config.MicroTaskEndValid := false.B
   tc.io.CDC_MicroTask_Config.MicroTask_TEComputeEndValid := false.B
-  tc.io.ASC_MicroTask_Config.foreach { c => c.MicroTaskReady := true.B; c.MicroTaskEndValid := false.B }
-  tc.io.BSC_MicroTask_Config.foreach { c => c.MicroTaskReady := true.B; c.MicroTaskEndValid := false.B }
-  tc.io.ASL_MicroTask_Config.foreach { c => c.MicroTaskReady := true.B; c.MicroTaskEndValid := false.B }
-  tc.io.BSL_MicroTask_Config.foreach { c => c.MicroTaskReady := true.B; c.MicroTaskEndValid := false.B }
   tc.io.accMemoryConfig.LoadMicroTaskReady := true.B
   tc.io.accMemoryConfig.StoreMicroTaskReady := true.B
   tc.io.accMemoryConfig.LoadMicroTaskEndValid := false.B
   tc.io.accMemoryConfig.StoreMicroTaskEndValid := false.B
   a.io.ConfigInfo <> tc.io.trLoader0Config
   b.io.ConfigInfo <> tc.io.trLoader1Config
+  tc.io.scaleLoaders.foreach(_.foreach { sl => sl.command.ready := true.B; sl.done.valid := false.B; sl.done.bits := false.B })
   tc.io.trLoader0Config.MicroTaskReady := a.io.ConfigInfo.MicroTaskReady && !io.blockLoader0
   a.io.ConfigInfo.MicroTaskValid := tc.io.trLoader0Config.MicroTaskValid && !io.blockLoader0
   for ((loader, i) <- Seq(a, b).zipWithIndex) {
@@ -448,6 +445,7 @@ class TrMatrixStoreControlHarness(implicit p: Parameters) extends CuteModule {
   taskController.io.ygjkctrl.amuCtrl.bits.pc.foreach(_ := "h80001000".U)
   taskController.io.ygjkctrl.amuCtrl.bits.coreid.foreach(_ := 0.U)
   io.a <> taskController.io.trStorer0
+  taskController.io.scaleLoaders.foreach(_.foreach { sl => sl.command.ready := true.B; sl.done.valid := false.B; sl.done.bits := false.B })
   taskController.io.trLoader0Config.MicroTaskReady := io.loadReady(0)
   taskController.io.trLoader1Config.MicroTaskReady := io.loadReady(1)
   taskController.io.accMemoryConfig.LoadMicroTaskReady := true.B
@@ -467,22 +465,6 @@ class TrMatrixStoreControlHarness(implicit p: Parameters) extends CuteModule {
   taskController.io.BDC_MicroTask_Config.MicroTaskEndValid := io.computeDone(1)
   taskController.io.CDC_MicroTask_Config.MicroTaskEndValid := io.computeDone(2)
   taskController.io.CDC_MicroTask_Config.MicroTask_TEComputeEndValid := false.B
-  taskController.io.ASC_MicroTask_Config.foreach { config =>
-    config.MicroTaskReady := true.B
-    config.MicroTaskEndValid := false.B
-  }
-  taskController.io.BSC_MicroTask_Config.foreach { config =>
-    config.MicroTaskReady := true.B
-    config.MicroTaskEndValid := false.B
-  }
-  taskController.io.ASL_MicroTask_Config.foreach { config =>
-    config.MicroTaskReady := true.B
-    config.MicroTaskEndValid := false.B
-  }
-  taskController.io.BSL_MicroTask_Config.foreach { config =>
-    config.MicroTaskReady := true.B
-    config.MicroTaskEndValid := false.B
-  }
   for ((cfg, i) <- Seq(taskController.io.trLoader0Config, taskController.io.trLoader1Config).zipWithIndex) {
     io.loadRegs(i) := cfg.MatrixRegId
     io.loadRows(i) := cfg.MatrixRegTensor_M

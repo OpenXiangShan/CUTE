@@ -121,25 +121,20 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     // The register contains Tensor_M * Tensor_K vectors of ReduceWidth bits.
     // Supply Matrix_M vectors to TE, each containing Matrix_N * ReduceWidth bits.
     // Supply K before M; repeat each K group for Tensor_N / Matrix_N column groups, then advance M.
-    val M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
-    val N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
-    val K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
-
-    // Write back compute results.
-    val addr_Iterator = Reg(UInt(32.W)) // Address iterator.
+    // Each K sweep visits the same linear range. Read issue and result
+    // writeback advance independently, including during pipeline drain.
+    private val addressBits = log2Ceil(AccMatrixRegBankNEntries)
+    private val readAddress = Reg(UInt(addressBits.W))
+    private val writeAddress = Reg(UInt(addressBits.W))
+    private val lastAddress = Reg(UInt(addressBits.W))
     val result_K_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
-
-    val Store_M_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
-    val Store_N_Iterator = Reg(UInt(MatrixRegMaxTensorDimBitSize.W))
 
     val M_IteratorMax = MatrixRegWorkingTensor_M >> log2Ceil(Matrix_MN)
     val N_IteratorMax = MatrixRegWorkingTensor_N >> log2Ceil(Matrix_MN)
     val K_IteratorMax = (MatrixRegWorkingTensor_K)
 
-    val Max_Caculate_Iter = Wire(UInt(cuteParams.mmaIterationCountWidth.W))
-    Max_Caculate_Iter := M_IteratorMax * N_IteratorMax * K_IteratorMax
-    val addr_IteratorMax = M_IteratorMax * N_IteratorMax
-
+    val Max_Caculate_Iter = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
+    private val sweepSize = M_IteratorMax * N_IteratorMax
     val Max_Store_Iter   = (MatrixRegWorkingTensor_M * MatrixRegWorkingTensor_N * D_Datatype) / (ResultWidthByte*Matrix_MN*Matrix_MN).U
 
     val CVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
@@ -155,13 +150,11 @@ class CDataController(implicit p: Parameters) extends CuteModule{
     when(state === s_mm_task){
         switch(calculate_state) {
             is(s_cal_init) {
-                M_Iterator := 0.U
-                N_Iterator := 0.U
-                K_Iterator := 0.U
-                addr_Iterator := 0.U
+                Max_Caculate_Iter := sweepSize * K_IteratorMax
+                lastAddress := sweepSize - 1.U
+                readAddress := 0.U
+                writeAddress := 0.U
                 result_K_Iterator := 0.U
-                Store_M_Iterator := 0.U
-                Store_N_Iterator := 0.U
                 CVectorCount := 0.U
                 DVectorCount := 0.U
                 ReadMatrixRegDataHoldValid := false.B
@@ -174,31 +167,15 @@ class CDataController(implicit p: Parameters) extends CuteModule{
                 {
                     //Max_Caculate_Iter
                     //Max_Store_Iter
-                    printf("[CDataController<%d>]CDataController: Max_Caculate_Iter is %d, Max_Store_Iter is %d\n",io.DebugInfo.DebugTimeStampe, Max_Caculate_Iter, Max_Store_Iter)
+                    printf("[CDataController<%d>]CDataController: Max_Caculate_Iter is %d, Max_Store_Iter is %d\n",io.DebugInfo.DebugTimeStampe, sweepSize * K_IteratorMax, Max_Store_Iter)
                 }
             }
             is(s_cal_working) {
-                // Stage 2: generate matrix-register read addresses.
-
-                // Iterate M in the outer loop, then N.
-                val load_addr =  M_Iterator * N_IteratorMax + N_Iterator
-                dontTouch(load_addr)
-
                 when(io.ComputeGo && CVectorCount < Max_Caculate_Iter){
-                    // Calculate the operand read address.
                     ReadRequest := true.B
-                    io.FromMatrixRegIO.ReadBankAddr.map(_.valid := true.B)
-                    io.FromMatrixRegIO.ReadBankAddr.map(_.bits := load_addr)
-                    N_Iterator := N_Iterator + 1.U
-                    when(N_Iterator === N_IteratorMax - 1.U){
-                        N_Iterator := 0.U
-                        M_Iterator := M_Iterator + 1.U
-                        when(M_Iterator === M_IteratorMax - 1.U){
-                            // Finish computation when the M iterator reaches its limit.
-                            M_Iterator := 0.U
-                            K_Iterator := K_Iterator + 1.U
-                        }
-                    }
+                    io.FromMatrixRegIO.ReadBankAddr.foreach(_.valid := true.B)
+                    io.FromMatrixRegIO.ReadBankAddr.foreach(_.bits := readAddress)
+                    readAddress := Mux(readAddress === lastAddress, 0.U, readAddress + 1.U)
                 }
 
                 val Response_valid = MatrixRegReadResponseData.map(_.valid).reduce(_&&_)
@@ -267,19 +244,16 @@ class CDataController(implicit p: Parameters) extends CuteModule{
                     WriteRequset := true.B// Write the matrix register whenever result data is valid.
                     io.ResultMatrix_D.ready := true.B
                     
-                    val store_addr = WireInit(addr_Iterator)
-                    io.FromMatrixRegIO.WriteBankAddr.map(_.bits := store_addr)// The write address follows the DVector counter.
+                    io.FromMatrixRegIO.WriteBankAddr.foreach(_.bits := writeAddress)
                     when(io.ResultMatrix_D.fire){
-                        addr_Iterator := addr_Iterator + 1.U
-                        when(addr_Iterator === addr_IteratorMax - 1.U){
-                            // Finish computation when the address iterator reaches its limit.
-                            addr_Iterator := 0.U
+                        writeAddress := Mux(writeAddress === lastAddress, 0.U, writeAddress + 1.U)
+                        when(writeAddress === lastAddress){
                             result_K_Iterator := result_K_Iterator + 1.U
                         }
                         DVectorCount := DVectorCount + 1.U
                         if (YJPCDCDebugEnable)
                         {
-                            printf("[CDataController<%d>]CDataController: DVectorCount is %d,Data is %x,store_addr is %x\n", io.DebugInfo.DebugTimeStampe, DVectorCount, io.ResultMatrix_D.bits,store_addr)
+                            printf("[CDataController<%d>]CDataController: DVectorCount is %d,Data is %x,store_addr is %x\n", io.DebugInfo.DebugTimeStampe, DVectorCount, io.ResultMatrix_D.bits,writeAddress)
                         }
                         when(DVectorCount === Max_Caculate_Iter - 1.U)
                         {// Compute results retain full precision; use Max_Caculate_Iter as the iteration limit.

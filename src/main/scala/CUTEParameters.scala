@@ -108,7 +108,7 @@ object ResponseChannelHelper {
   }
 
   private val LoaderBridgeChannelConfigPattern =
-    "^TL0(L|1|2|4|8)TL1(L|1|2|4|8)AL0(L|1|2|4|8)TS0(L|1|2|4|8)AS0(L|1|2|4|8)$".r
+    "^TL0(L|1|2|4|8)TL1(L|1|2|4|8)(?:SL0LSL1L)?AL0(L|1|2|4|8)TS0(L|1|2|4|8)(?:SS0L)?AS0(L|1|2|4|8)$".r
   private val LegacyLoaderBridgeChannelConfigPattern =
     "^A(L|1|2|4|8)B(L|1|2|4|8)CL(L|1|2|4|8)CS(L|1|2|4|8)(?:AS(1|2|4|8))?$".r
 
@@ -211,6 +211,7 @@ case class MatrixIsaParams(
     enableMxfp4Fp32: Boolean = false,
     enableMxfp8Fp32: Boolean = false,
     enableNvfp4Fp32: Boolean = false,
+    enableMxint4Fp32: Boolean = false,
     fpeOps: Option[Set[FpeOp.Value]] = None,
 ) {
 
@@ -221,13 +222,22 @@ case class MatrixIsaParams(
             enableInt8Int32 -> Int8, enableInt4Int32 -> Int4, enableFp8Fp32 -> Fp8,
             enableBf16Fp32 -> Set(BF16BF16F32), enableFp16Fp32 -> Set(F16F16F32),
             enableTf32Fp32 -> Set(TF32TF32F32), enableMxfp8Fp32 -> MxFp8,
-            enableMxfp4Fp32 -> Set(Mxfp4F32), enableNvfp4Fp32 -> Set(Nvfp4F32))
+            enableMxint4Fp32 -> Set(Mxint4F32), enableMxfp4Fp32 -> Set(Mxfp4F32), enableNvfp4Fp32 -> Set(Nvfp4F32))
         CuteFpeConfig(fpeOps.getOrElse(groups.collect { case (true, ops) => ops }.flatten.toSet))
     }
 
     def enableMatrix: Boolean = enable32BitDst || enable16BitDst
     def enable16BitDst: Boolean = enableFp8Fp16 || enableFp8Bf16 || enableFp16Fp16
     def enable32BitDst: Boolean = fpeConfig.enabledOps.nonEmpty
+    def scaleRowBytes(dataRowBytes: Int): Int = {
+        import FpeOp._
+        val ops = fpeConfig.enabledOps
+        if (ops(Nvfp4F32)) dataRowBytes / 8
+        else if (ops(Mxfp4F32) || ops(Mxint4F32)) dataRowBytes / 16
+        else if (fpeConfig.enableScalingFactor) dataRowBytes / 32
+        else 0
+    }
+
     def enableScalingFactor: Boolean = fpeConfig.enableScalingFactor
 }
 
@@ -316,7 +326,7 @@ final case class CuteProfile(
   /** Additional restrictions of the integrated command decoder and memory units. */
   def validateForCore(): Unit = {
     // The core encodes whole precision groups. AMU multiply commands select 32-bit results.
-    require(!isa.enable16BitDst && !isa.enableMxfp4Fp32 && !isa.enableMxfp8Fp32 && !isa.enableNvfp4Fp32,
+    require(!isa.enable16BitDst,
       "integrated MMA requires a core-encodable group with a 32-bit result")
     require(isa.fpeOps.forall(_ == isa.copy(fpeOps = None).fpeConfig.enabledOps),
       "integrated PE operations must equal the full groups accepted by the core")
@@ -342,7 +352,8 @@ object CuteProfile {
   val BeatBits = BeatBytes * 8
 
   val Default = CuteProfile(Matrix_MN = 8, ReduceWidthByte = 32,
-    isa = CuteIsa.Int8Fp8Bf16.copy(enableInt4Int32 = true, enableFp16Fp32 = true, enableTf32Fp32 = true))
+    isa = CuteIsa.Int8Fp8Bf16.copy(enableInt4Int32 = true, enableFp16Fp32 = true, enableTf32Fp32 = true,
+      enableNvfp4Fp32 = true, enableMxfp4Fp32 = true, enableMxint4Fp32 = true, enableMxfp8Fp32 = true))
   val Minimal = Default.copy(Matrix_MN = 4, isa = CuteIsa.Int8Fp8Bf16)
   val Tiny = Minimal.copy(isa = CuteIsa.Fp8Bf16)
   private val eight = ParameterizedLoaderMode(8)
@@ -780,9 +791,6 @@ case class CuteParams(
      * Scale Factor Parameters
      */
     def ScaleWidth = ReduceWidthByte * 8 * CuteFpeFormat.ScaleElementWidth / CuteFpeFormat.MinDataTypeWidth / CuteFpeFormat.MinGroupSize   // maximum bit width needed for one group scale
-    def ABScaleSize = Tensor_MN * ReduceGroupSize * ScaleWidth
-    def ABScaleNSlices = outsideDataWidth / ScaleWidth / ReduceGroupSize  // maximum scale length for one Tensor_K per slice
-    def ABScaleBankNEntries = ABScaleSize / (ABScaleNSlices * ScaleWidth * ReduceGroupSize)
 
     // require(ReduceGroupSize == 2, "ReduceGroupSize must be 2, Wait for update")
     require(outsideDataWidthByte <= Tensor_K, "outsideDataWidthByte must be less than or equal to Tensor_K, or a load will exceed the subtensor in micro load")
@@ -821,9 +829,6 @@ trait HasCuteParams {
     def outsideDataWidthByte = cuteParams.outsideDataWidthByte
     def ReduceWidthByte = cuteParams.ReduceWidthByte
     def ReduceWidth = cuteParams.ReduceWidth
-    def mxfp8ScaleWidth = ReduceWidth * 8 / 8 / 32 //total scale width accepted by one PE per cycle [single scale width 8-bit, single element width 4-bit, groupsize 32]
-    def nvfp4ScaleWidth = ReduceWidth * 8 / 4 / 16 //total scale width accepted by one PE per cycle [single scale width 8-bit, single element width 4-bit, groupsize 16]
-    def mxfp4ScaleWidth = ReduceWidth * 8 / 4 / 32 //total scale width accepted by one PE per cycle [single scale width 8-bit, single element width 4-bit, groupsize 32]
     def TrLoadNeedsFillTable = cuteParams.TrLoadNeedsFillTable
     def ResultWidthByte = cuteParams.ResultWidthByte
     def ResultWidth = cuteParams.ResultWidth
@@ -858,8 +863,6 @@ trait HasCuteParams {
     def TrMatrixRegBankNEntries = cuteParams.TrMatrixRegBankNEntries
     def AccMatrixRegBankNEntries = cuteParams.AccMatrixRegBankNEntries
     def ScaleWidth = cuteParams.ScaleWidth
-    def ABScaleBankNEntries = cuteParams.ABScaleBankNEntries
-    def ABScaleNSlices = cuteParams.ABScaleNSlices
     def TrLoader0ReadFromMemoryFIFODepth = cuteParams.TrLoader0ReadFromMemoryFIFODepth
     def TrLoader1ReadFromMemoryFIFODepth = cuteParams.TrLoader1ReadFromMemoryFIFODepth
     def AccLoader0ReadFromMemoryFIFODepth = cuteParams.AccLoader0ReadFromMemoryFIFODepth
@@ -1032,10 +1035,6 @@ class ADCMicroTaskConfigIO()(implicit p: Parameters) extends ADCMicroTaskConfigB
     val dataType                        = (UInt(ElementDataType.DataTypeBitWidth.W))
 }
 
-class ASCMicroTaskConfigIO()(implicit p: Parameters) extends ADCMicroTaskConfigBaseIO {
-    val computeType                       = UInt(MteComputeType.ComputeTypeBitWidth.W)
-}
-
 class BDCMicroTaskConfigBaseIO()(implicit p: Parameters) extends CuteBundle{
     val MatrixRegTensor_M                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
     val MatrixRegTensor_K                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
@@ -1052,10 +1051,6 @@ class BDCMicroTaskConfigBaseIO()(implicit p: Parameters) extends CuteBundle{
 
 class BDCMicroTaskConfigIO()(implicit p: Parameters) extends BDCMicroTaskConfigBaseIO {
     val dataType                        = (UInt(ElementDataType.DataTypeBitWidth.W))
-}
-
-class BSCMicroTaskConfigIO()(implicit p: Parameters) extends BDCMicroTaskConfigBaseIO {
-    val computeType                       = UInt(MteComputeType.ComputeTypeBitWidth.W)
 }
 
 class CDCMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
@@ -1094,48 +1089,6 @@ class CDCMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
     val coreid                            = Option.when(EnableDifftest) (UInt(8.W))
 }
 
-class ApplicationScale_A_Info()(implicit p: Parameters) extends CuteBundle{
-    val ApplicationScale_A_BaseVaddr   = (UInt(MMUAddrWidth.W))
-    val BlockScale_A_BaseVaddr         = (UInt(MMUAddrWidth.W))  // main active field
-    val computeType                     = (UInt(MteComputeType.ComputeTypeBitWidth.W))
-}
-
-class ASLMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
-
-    val ApplicationScale_A = (new ApplicationScale_A_Info)
-
-    val MatrixRegTensor_M                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegTensor_K                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
-
-    val Conherent                           = (Bool())      //whether coherence is needed
-
-    val MicroTaskReady                      = Flipped(Bool())//can configure the next task
-    val MicroTaskValid                      = (Bool())       //current task configuration is valid
-    val MicroTaskEndValid                   = Flipped(Bool())//current task completed
-    val MicroTaskEndReady                   = (Bool())       //current task completion acknowledged
-}
-
-class BSLMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
-
-    val ApplicationScale_B = (new ApplicationScale_B_Info)
-
-    val MatrixRegTensor_N                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
-    val MatrixRegTensor_K                 = (UInt(MatrixRegMaxTensorDimBitSize.W))
-
-    val Conherent                           = (Bool())      //whether coherence is needed
-
-    val MicroTaskReady                      = Flipped(Bool())//can configure the next task
-    val MicroTaskValid                      = (Bool())       //current task configuration is valid
-    val MicroTaskEndValid                   = Flipped(Bool())//current task completed
-    val MicroTaskEndReady                   = (Bool())       //current task completion acknowledged
-}
-
-class ApplicationScale_B_Info()(implicit p: Parameters) extends CuteBundle{
-    val ApplicationScale_B_BaseVaddr   = (UInt(MMUAddrWidth.W))
-    val BlockScale_B_BaseVaddr         = (UInt(MMUAddrWidth.W))   // main active field
-    val computeType                     = (UInt(MteComputeType.ComputeTypeBitWidth.W))
-}
-
 class MTEMicroTaskConfigIO()(implicit p: Parameters) extends CuteBundle{
     val MicroTaskValid                      = (Bool())       //current task configuration is valid
     val computeType                         = Output(UInt(MteComputeType.ComputeTypeBitWidth.W))
@@ -1154,24 +1107,6 @@ class TrDataControlMatrixRegIO(implicit p: Parameters) extends CuteBundle{
     //bankdata is the row data for each of the nbanks banks; it is a Vec with nbanks elements, each a UInt whose width is ReduceWidthByte*8
     val Data = Valid(Vec(TrMatrixRegNBanks, UInt(TrMatrixRegEntryBitSize.W)))
     //chosen selects the MatrixReg; it is a Bool. We use double buffering, selecting one for output and one for loading
-    // val Chosen = Input(Bool())
-}
-
-class ABScaleControlMatrixRegIO(implicit p: Parameters) extends CuteBundle{
-    //bankaddr is the row-select signal for each of the nbanks banks; it is a Vec with nbanks elements, each a UInt whose width is log2Ceil(TrMatrixRegBankNLines), and it is input data that requires handshaking
-    val BankAddr = Flipped(DecoupledIO(UInt(log2Ceil(ABScaleBankNEntries).W)))
-    //bankdata is the row data for each of the nbanks banks; it is a Vec with nbanks elements, each a UInt whose width is ReduceWidthByte*8
-    val Data = Valid(Vec(ABScaleNSlices, UInt((ScaleWidth * ReduceGroupSize).W)))
-    //chosen selects the MatrixReg; it is a Bool. We use double buffering, selecting one for output and one for loading
-    // val Chosen = Input(Bool())
-}
-
-class ABScaleLoaderMatrixRegIO(implicit p: Parameters) extends CuteBundle{
-    //bankaddr is the row-select signal for each of the nbanks banks; it is a Vec with nbanks elements, each a UInt whose width is log2Ceil(AScratchpadBankNLines), and it is input data that requires handshaking
-    val BankAddr = Flipped(Valid(UInt(log2Ceil(ABScaleBankNEntries).W)))
-    //bankdata is the row data for each of the nbanks banks; it is a Vec with nbanks elements, each a UInt whose width is ReduceWidthByte*8
-    val Data = Flipped(Valid(Vec(ABScaleNSlices, UInt((ScaleWidth * ReduceGroupSize).W))))
-    //chosen selects the ScratchPad; it is a Bool. We use double buffering, selecting one for output and one for loading
     // val Chosen = Input(Bool())
 }
 

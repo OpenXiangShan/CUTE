@@ -130,9 +130,9 @@ class LocalMMUSchedulerSpec extends AnyFlatSpec with ChiselScalatestTester {
       Seq(
         LocalMMUSourceClass.AccStorer0,
         LocalMMUSourceClass.TrLoader0,
-        LocalMMUSourceClass.AScale,
+        LocalMMUSourceClass.ScaleLoader0,
         LocalMMUSourceClass.TrLoader1,
-        LocalMMUSourceClass.BScale
+        LocalMMUSourceClass.ScaleLoader1
       ).foreach { source =>
         dut.io.candidates(source)(lane).valid.poke(true.B)
         dut.io.candidates(source)(lane).bits.physicalInput.poke(lane.U)
@@ -145,12 +145,12 @@ class LocalMMUSchedulerSpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.priorityBlocked(LocalMMUSourceClass.AccStorer0).expect((1 << lane).U)
 
       dut.io.candidates(LocalMMUSourceClass.TrLoader0)(lane).valid.poke(false.B)
-      dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.AScale.U)
-      dut.io.candidates(LocalMMUSourceClass.AScale)(lane).valid.poke(false.B)
+      dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.ScaleLoader0.U)
+      dut.io.candidates(LocalMMUSourceClass.ScaleLoader0)(lane).valid.poke(false.B)
       dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.TrLoader1.U)
       dut.io.candidates(LocalMMUSourceClass.TrLoader1)(lane).valid.poke(false.B)
-      dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.BScale.U)
-      dut.io.candidates(LocalMMUSourceClass.BScale)(lane).valid.poke(false.B)
+      dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.ScaleLoader1.U)
+      dut.io.candidates(LocalMMUSourceClass.ScaleLoader1)(lane).valid.poke(false.B)
       dut.io.selectedOwner(lane).expect(LocalMMUSourceClass.AccStorer0.U)
     }
   }

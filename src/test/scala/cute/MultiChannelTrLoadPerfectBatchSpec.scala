@@ -42,10 +42,11 @@ class ABLocalMmuPriorityHarness(implicit p: Parameters) extends CuteModule {
   }
 
   tieOffSource(localMmu.io.trStorer0Memory)
+  tieOffSource(localMmu.io.scaleStorer0Memory)
   tieOffSource(localMmu.io.accLoader0Memory)
   tieOffSource(localMmu.io.accStorer0Memory)
-  tieOffSource(localMmu.io.ASLocalMMUIO)
-  tieOffSource(localMmu.io.BSLocalMMUIO)
+  tieOffSource(localMmu.io.scaleLoader0Memory)
+  tieOffSource(localMmu.io.scaleLoader1Memory)
 
   io.aPerf := trLoader0.io.perfProbe
   io.bPerf := trLoader1.io.perfProbe

@@ -9,14 +9,16 @@ object LocalMMUSourceClass {
   val AccLoader0 = 0
   val AccStorer0 = 1
   val TrLoader0 = 2
-  val AScale = 3
+  val ScaleLoader0 = 3
   val TrLoader1 = 4
-  val BScale = 5
+  val ScaleLoader1 = 5
   val TrStorer0 = 6
-  val Count = 7
+  val ScaleStorer0 = 7
+  val Count = 8
   val None = Count
 
-  val names = Seq("CLoad", "CStore", "A", "AScale", "B", "BScale", "trStorer0")
+  // Preserve the counter names consumed by performance scripts.
+  val names = Seq("CLoad", "CStore", "A", "AScale", "B", "BScale", "trStorer0", "scaleStorer0")
 }
 
 class LocalMMUSchedulerCandidate(val bankCount: Int)(implicit p: Parameters) extends CuteBundle {
@@ -28,7 +30,7 @@ class LocalMMUSchedulerCandidate(val bankCount: Int)(implicit p: Parameters) ext
 }
 
 /**
- * Admit current candidates in CLoad > A > AScale > B > BScale > CStore order.
+ * Admit candidates in AL0 > TL0 > SL0 > TL1 > SL1 > AS0 > TS0 > SS0 order.
  * This is a combinational Decoupled arbiter: only fire transfers ownership.
  * In particular, grouped arbiters and allocated source IDs may change while
  * stalled, so no unaccepted payload or route is reserved here.
@@ -133,11 +135,12 @@ class CollisionAwareLocalMMUScheduler(
   val priorityOrder = Seq(
     LocalMMUSourceClass.AccLoader0,
     LocalMMUSourceClass.TrLoader0,
-    LocalMMUSourceClass.AScale,
+    LocalMMUSourceClass.ScaleLoader0,
     LocalMMUSourceClass.TrLoader1,
-    LocalMMUSourceClass.BScale,
+    LocalMMUSourceClass.ScaleLoader1,
     LocalMMUSourceClass.AccStorer0,
-    LocalMMUSourceClass.TrStorer0
+    LocalMMUSourceClass.TrStorer0,
+    LocalMMUSourceClass.ScaleStorer0
   )
 
   // Commit tiers progressively. Request lanes and addressed L2 banks selected
@@ -213,9 +216,9 @@ class CollisionAwareLocalMMUScheduler(
   // Preserve the performance interface; no requests are held by this arbiter.
   io.held := 0.U
   val abRefillFire = io.selectedFire(LocalMMUSourceClass.TrLoader0) |
-    io.selectedFire(LocalMMUSourceClass.AScale) |
+    io.selectedFire(LocalMMUSourceClass.ScaleLoader0) |
     io.selectedFire(LocalMMUSourceClass.TrLoader1) |
-    io.selectedFire(LocalMMUSourceClass.BScale)
+    io.selectedFire(LocalMMUSourceClass.ScaleLoader1)
   io.cLoadRefill := io.collisionMasked(0) & abRefillFire
 
   for (lane <- 0 until laneCount) {

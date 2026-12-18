@@ -19,10 +19,12 @@ class ADataController(implicit p: Parameters) extends CuteModule{
         // Matrix-register interface.
         val FromMatrixRegIO = Flipped(new TrDataControlMatrixRegIO)
         val ConfigInfo = Flipped(new ADCMicroTaskConfigIO)
+        val scaleRead = Option.when(cuteMatrixExtension.enableScalingFactor)(Valid(new ScaleReadPosition))
         val VectorA = DecoupledIO(UInt((ReduceWidth*Matrix_MN).W))
         val ComputeGo = Input(Bool())// TE lockstep signal: the next operand can be accepted.
         val DebugInfo = Input(new DebugInfoIO)
         val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
+        val readPending = Output(Bool())
         // val CaculateEnd = DecoupledIO(Bool())
         // val TaskEnd = Flipped(DecoupledIO(Bool()))
     })
@@ -33,6 +35,7 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     io.ConfigInfo.MicroTaskReady := false.B
     io.ConfigInfo.MicroTaskEndValid := false.B
 
+    io.scaleRead.foreach { r => r.valid := false.B; r.bits := DontCare }
     val ConfigInfo = io.ConfigInfo
     val CurrentMatrixRegId = Reg(UInt(TrMatrixRegIdWidth.W))
     io.MatrixRegId := CurrentMatrixRegId
@@ -123,6 +126,8 @@ class ADataController(implicit p: Parameters) extends CuteModule{
     val AVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
     val ARequestVectorCount = Reg(UInt(cuteParams.mmaIterationCountWidth.W))
 
+    io.readPending := state === s_mm_task && calculate_state === s_cal_working &&
+        ARequestVectorCount < Max_Caculate_Iter
     val MatrixRegRequestBankAddr = io.FromMatrixRegIO.BankAddr  // Addresses requested from the matrix register.
     MatrixRegRequestBankAddr.bits := DontCare
     MatrixRegRequestBankAddr.valid := false.B // Invalid by default.
@@ -155,14 +160,19 @@ class ADataController(implicit p: Parameters) extends CuteModule{
                 }
                 // MTE iterates M, then N, then K; ComputeGo advances the Max_Caculate_Iter operand requests.
                 val next_addr = Wire(UInt(TrMatrixRegBankNEntries.W))
-                next_addr := M_Iterator * K_IteratorMax + K_Iterator
+                next_addr := M_Iterator * ReduceGroupSize.U + K_Iterator
                 MatrixRegRequestBankAddr.bits.foreach(_ := next_addr)
                 
                 // ComputeGo consumes one operand and permits the next read.
                 // The SRAM read takes one cycle; hold its response if computation stalls before it arrives.
                 // When ComputeGo resumes, forward the held operand to TE.
-                when(io.ComputeGo && ARequestVectorCount < Max_Caculate_Iter){
+                when(io.ComputeGo && io.readPending){
                     // Calculate the operand read address.
+                    io.scaleRead.foreach { r =>
+                        r.valid := true.B
+                        r.bits.row := M_Iterator << log2Ceil(Matrix_MN)
+                        r.bits.k := K_Iterator
+                    }
                     MatrixRegRequestBankAddr.valid := true.B
                     ARequestVectorCount := ARequestVectorCount + 1.U
                     N_Iterator := N_Iterator + 1.U

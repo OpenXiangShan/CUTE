@@ -26,13 +26,10 @@ class TaskControllerIO(implicit p: Parameters) extends CuteBundle {
   val ygjkctrl = Flipped(new YGJKControl)
   val ADC_MicroTask_Config = new ADCMicroTaskConfigIO
   val BDC_MicroTask_Config = new BDCMicroTaskConfigIO
-  val ASC_MicroTask_Config = Option.when(cuteMatrixExtension.enableScalingFactor)(new ASCMicroTaskConfigIO)
-  val BSC_MicroTask_Config = Option.when(cuteMatrixExtension.enableScalingFactor)(new BSCMicroTaskConfigIO)
   val CDC_MicroTask_Config = new CDCMicroTaskConfigIO
   val trLoader0Config = new TrLoadTaskConfigIO
   val trLoader1Config = new TrLoadTaskConfigIO
-  val ASL_MicroTask_Config = Option.when(cuteMatrixExtension.enableScalingFactor)(new ASLMicroTaskConfigIO)
-  val BSL_MicroTask_Config = Option.when(cuteMatrixExtension.enableScalingFactor)(new BSLMicroTaskConfigIO)
+  val scaleLoaders = Option.when(cuteMatrixExtension.enableScalingFactor)(Vec(2, new ScaleTransferPort))
   val accMemoryConfig = new AccMemoryTaskConfigIO
   val trStorer0 = new TrStoreControlIO
   val MTE_MicroTask_Config = new MTEMicroTaskConfigIO
@@ -46,7 +43,7 @@ abstract class BaseTaskController(implicit p: Parameters) extends CuteModule {
 }
 
 object TaskCtrlOpKind extends ChiselEnum {
-  val NopLike, LoadA, LoadB, LoadC, Compute, Store, Release, ZeroAcc, ZeroTr = Value
+  val NopLike, LoadA, LoadB, LoadC, Compute, Store, Release, ZeroAcc, ZeroTr, ScaleLoad = Value
 }
 
 class TaskController(implicit p: Parameters) extends BaseTaskController {
@@ -76,16 +73,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.ADC_MicroTask_Config.MicroTaskValid := false.B
   io.ADC_MicroTask_Config.MicroTaskEndReady := false.B
 
-  io.ASC_MicroTask_Config.foreach { cfg =>
-    cfg.MatrixRegTensor_M := 0.U
-    cfg.MatrixRegTensor_K := 0.U
-    cfg.MatrixRegTensor_N := 0.U
-    cfg.MatrixRegId := 0.U
-    cfg.computeType := MteComputeType.ComputeTypeUndef
-    cfg.Is_Transpose := false.B
-    cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := true.B
-  }
 
   io.BDC_MicroTask_Config.dataType := 0.U
   io.BDC_MicroTask_Config.MatrixRegTensor_M := 0.U
@@ -96,16 +83,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.BDC_MicroTask_Config.MicroTaskValid := false.B
   io.BDC_MicroTask_Config.MicroTaskEndReady := false.B
 
-  io.BSC_MicroTask_Config.foreach { cfg =>
-    cfg.MatrixRegTensor_M := 0.U
-    cfg.MatrixRegTensor_K := 0.U
-    cfg.MatrixRegTensor_N := 0.U
-    cfg.MatrixRegId := 0.U
-    cfg.computeType := MteComputeType.ComputeTypeUndef
-    cfg.Is_Transpose := false.B
-    cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := true.B
-  }
 
   io.CDC_MicroTask_Config.ApplicationTensor_C.dataType := 0.U
   io.CDC_MicroTask_Config.ApplicationTensor_D.dataType := 0.U
@@ -142,23 +119,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     cfg.coreid.foreach(_ := 0.U)
   }
 
-  io.ASL_MicroTask_Config.foreach { cfg =>
-    cfg.ApplicationScale_A := 0.U.asTypeOf(cfg.ApplicationScale_A)
-    cfg.MatrixRegTensor_M := 0.U
-    cfg.MatrixRegTensor_K := 0.U
-    cfg.Conherent := false.B
-    cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := false.B
-  }
-
-  io.BSL_MicroTask_Config.foreach { cfg =>
-    cfg.ApplicationScale_B := 0.U.asTypeOf(cfg.ApplicationScale_B)
-    cfg.MatrixRegTensor_N := 0.U
-    cfg.MatrixRegTensor_K := 0.U
-    cfg.Conherent := false.B
-    cfg.MicroTaskValid := false.B
-    cfg.MicroTaskEndReady := false.B
-  }
 
   io.accMemoryConfig.ApplicationTensor_C := 0.U.asTypeOf(io.accMemoryConfig.ApplicationTensor_C)
   io.accMemoryConfig.ApplicationTensor_D := 0.U.asTypeOf(io.accMemoryConfig.ApplicationTensor_D)
@@ -309,8 +269,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   class IssueWindowPayload(implicit p: Parameters) extends CuteBundle {
     val ctrl = new AmuCtrlIO
     val access = new RegisterAccess
-    val trLoadBeats = UInt(MatrixRegMaxTensorDimBitSize.W)
-    val trTailBytes = UInt(log2Ceil(outsideDataWidthByte + 1).W)
+    val loadBeats = UInt(MatrixRegMaxTensorDimBitSize.W)
+    val loadTailBytes = UInt(log2Ceil(outsideDataWidthByte + 1).W)
     val trOddTail = Bool()
     val seqId = UInt(SeqIdWidth.W)
     val fifoIdx = UInt(4.W)
@@ -338,6 +298,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val computeIssueIdx = RegInit(0.U(ComputeFifoIdxWidth.W))
   val storeIssueIdx = RegInit(0.U(StoreFifoIdxWidth.W))
 
+  private val scaleLoaders = io.scaleLoaders.toSeq.flatMap(_.toSeq).map { port =>
+    port -> RegInit(0.U.asTypeOf(new FuTracker))
+  }
   val fuTrLoader0 = RegInit(0.U.asTypeOf(new FuTracker))
   val fuTrLoader1 = RegInit(0.U.asTypeOf(new FuTracker))
   val fuAccLoader0 = RegInit(0.U.asTypeOf(new FuTracker))
@@ -363,8 +326,27 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val accStorer0OwnerValid = fuAccStorer0.busy && slots(fuAccStorer0.ownerSlot).valid
   val computeOwnerValid = fuCompute.busy && slots(fuCompute.ownerSlot).valid
 
-  io.trLoader0Config.MicroTaskEndReady := trLoader0OwnerValid
-  io.trLoader1Config.MicroTaskEndReady := trLoader1OwnerValid
+  // Both halves of mzero.tr complete together, even when TL and SL finish out of order.
+  if (scaleLoaders.isEmpty) {
+    io.trLoader0Config.MicroTaskEndReady := trLoader0OwnerValid
+    io.trLoader1Config.MicroTaskEndReady := trLoader1OwnerValid
+  } else {
+    val trLoaders = Seq(io.trLoader0Config -> fuTrLoader0, io.trLoader1Config -> fuTrLoader1)
+    for ((sl, fu) <- scaleLoaders) {
+      val zero = slots(fu.ownerSlot).opKind === TaskCtrlOpKind.ZeroTr
+      val trDone = trLoaders.map { case (tl, tr) =>
+        tr.busy && tr.ownerSlot === fu.ownerSlot && tl.MicroTaskEndValid
+      }.reduce(_ || _)
+      sl.done.ready := fu.busy && (!zero || trDone)
+    }
+    for ((tl, fu) <- trLoaders) {
+      val zero = slots(fu.ownerSlot).opKind === TaskCtrlOpKind.ZeroTr
+      val scaleDone = scaleLoaders.map { case (sl, scale) =>
+        scale.busy && scale.ownerSlot === fu.ownerSlot && sl.done.valid
+      }.reduce(_ || _)
+      tl.MicroTaskEndReady := fu.busy && (!zero || scaleDone)
+    }
+  }
   io.accMemoryConfig.LoadMicroTaskEndReady := accLoader0OwnerValid
   io.accMemoryConfig.StoreMicroTaskEndReady := accStorer0OwnerValid
   io.trStorer0.done.ready := trStorer0OwnerValid
@@ -428,12 +410,17 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     assert(deqLoadSelOneHot, "TaskController: MLS load selector must be onehot among isA/isB/isacc")
   }
 
+  when (deqValid && deqIsLsu && deqLsu.isScale) {
+    assert(cuteMatrixExtension.enableScalingFactor.B && !deqLsu.isacc)
+  }
   val deqOpKind = Wire(TaskCtrlOpKind())
   deqOpKind := TaskCtrlOpKind.NopLike
   when(deqIsMma) {
     val supported = decodeMmaComputeType(deqMma) =/= MteComputeType.ComputeTypeUndef
     when(deqValid) { assert(supported, "Unsupported CUTE MMA operation") }
     when(supported) { deqOpKind := TaskCtrlOpKind.Compute }
+  }.elsewhen(deqIsLoad && deqLsu.isScale) {
+    deqOpKind := TaskCtrlOpKind.ScaleLoad
   }.elsewhen(deqIsLsu && deqLsu.ls === 1.U) {
     deqOpKind := TaskCtrlOpKind.Store
   }.elsewhen(deqIsLoad && deqLoadSelOneHot && deqLsu.isA) {
@@ -457,7 +444,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       access.readB := trMask(deqMma.ms2)
       access.dst := accMask(deqMma.md)
     }
-    is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB) { access.dst := trMask(deqLsu.ms) }
+    is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB, TaskCtrlOpKind.ScaleLoad) { access.dst := trMask(deqLsu.ms) }
     is(TaskCtrlOpKind.LoadC) { access.dst := accMask(deqLsu.ms) }
     is(TaskCtrlOpKind.ZeroTr) { access.dst := trMask(deqArith.md) }
     is(TaskCtrlOpKind.ZeroAcc) { access.dst := accMask(deqArith.md) }
@@ -481,13 +468,12 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val trLoader1Ready = !fuTrLoader1.busy && io.trLoader1Config.MicroTaskReady
   val trLoadReady = trLoader0Ready || trLoader1Ready
 
-  val scaleControllersReady = io.ASC_MicroTask_Config.zip(io.BSC_MicroTask_Config).map { case (a, b) =>
-    a.MicroTaskReady && b.MicroTaskReady
-  }.getOrElse(true.B)
+  private val scaleReady = scaleLoaders.map { case (port, fu) => port.command.ready && !fu.busy }
+  private val anyScaleReady = scaleReady.foldLeft(false.B)(_ || _)
   val accLoadReady = !fuAccLoader0.busy && io.accMemoryConfig.LoadMicroTaskReady
   val accStoreReady = !fuAccStorer0.busy && io.accMemoryConfig.StoreMicroTaskReady
   val computeReady = !fuCompute.busy && io.ADC_MicroTask_Config.MicroTaskReady &&
-    io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady
+    io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady
 
   val readyBySlot = Wire(Vec(WinDepth, Bool()))
   for (i <- 0 until WinDepth) {
@@ -504,7 +490,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       TaskCtrlOpKind.LoadB.asUInt -> trLoadReady,
       TaskCtrlOpKind.LoadC.asUInt -> accLoadReady,
       TaskCtrlOpKind.ZeroAcc.asUInt -> accLoadReady,
-      TaskCtrlOpKind.ZeroTr.asUInt -> trLoadReady,
+      TaskCtrlOpKind.ZeroTr.asUInt -> (trLoadReady && (scaleLoaders.isEmpty.B || anyScaleReady)),
+      TaskCtrlOpKind.ScaleLoad.asUInt -> anyScaleReady,
       TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(payload.ctrl).isacc, accStoreReady, trStoreReady),
       TaskCtrlOpKind.Compute.asUInt -> (mmaPortsFree && computeReady)
     ))
@@ -527,16 +514,18 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   // A valid grant selects exactly one slot, preserving its opKind encoding.
   val issueSlot = suppressEnumCastWarning { Mux1H(grantOH, slots) }
   val issuePayload = Mux1H(grantOH, slotPayloads)
+  assert(!issueFound || issueSlot.opKind.isValid, "invalid issue operation")
   val issueSelectedIsRelease = issueFound && issueSlot.opKind === TaskCtrlOpKind.Release
   val selectedRelease = issuePayload.ctrl.data.asTypeOf(new AmuReleaseIO)
   io.ygjkctrl.mrelease.valid := issueSelectedIsRelease
   io.ygjkctrl.mrelease.bits.msyncRd(selectedRelease.msyncRd) := true.B
   val issueFire = issueFound && (!issueSelectedIsRelease || io.ygjkctrl.mrelease.ready)
 
+  val releaseDone = issueFire && issueSelectedIsRelease
   when(issueSelectedIsRelease && !io.ygjkctrl.mrelease.ready) {
     releaseHoldValid := true.B
     releaseHoldSlotIdx := issueSlotIdx
-  }.elsewhen(issueFire && issueSelectedIsRelease) {
+  }.elsewhen(releaseDone) {
     releaseHoldValid := false.B
   }
 
@@ -544,6 +533,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val headSlot = slots(winHead)
 
   val headDoneByFu =
+    scaleLoaders.map { case (p, fu) => p.done.fire && fu.ownerSlot === winHead }.foldLeft(false.B)(_ || _) ||
     (trLoader0Done && fuTrLoader0.busy && fuTrLoader0.ownerSlot === winHead) ||
     (trLoader1Done && fuTrLoader1.busy && fuTrLoader1.ownerSlot === winHead) ||
     (accLoader0Done && fuAccLoader0.busy && fuAccLoader0.ownerSlot === winHead) ||
@@ -573,12 +563,13 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   private def computeKBytes(mma: AmuMmaIO): UInt = {
     val k = mma.mtilek
     // The MMA payload encodes width in two bits and signedness/variant in bit 2.
-    MuxLookup(mma.types1(1, 0), k)(Seq(
+    val unscaled = MuxLookup(mma.types1(1, 0), k)(Seq(
       Bundles.MSew.e8 -> k,
       Bundles.MSew.e16 -> (k << 1),
       Bundles.MSew.e32 -> (k << 2),
       Bundles.MSew.e4(1, 0) -> Mux(mma.isfp, k, k >> 1)
     ))
+    Mux(mma.blockScaled, Mux(AmuScaleType.is4Bit(mma.types1), (k +& 1.U) >> 1, k), unscaled)
   }
 
   private def loadDataType(widths: UInt): UInt = {
@@ -609,18 +600,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     beatCount.pad(MatrixRegMaxTensorDimBitSize)(MatrixRegMaxTensorDimBitSize - 1, 0)
   }
 
-  private def loadHasTail(dim: UInt, widths: UInt): Bool = {
-    loadByteCount(dim, widths)(log2Ceil(outsideDataWidthByte) - 1, 0).orR
-  }
-
-  private def loadTailByteMask(dim: UInt, widths: UInt): UInt = {
-    Cat(0.U((log2Ceil(outsideDataWidthByte + 1) - log2Ceil(outsideDataWidthByte)).W), loadByteCount(dim, widths)(log2Ceil(outsideDataWidthByte) - 1, 0))
-  }
-
   private def decodeMmaComputeType(mma: AmuMmaIO): UInt = {
     import FpeOp._
-    // AmuMmaIO encodes source width and signedness in each three-bit field.
-    // MX formats without a packet encoding can still be selected at MatrixTE.
+    // Unscaled sources encode width and signedness or FP variant.
     val encodings = Seq(
       (false, 0, 0, U8U8I32), (false, 4, 0, I8U8I32),
       (false, 0, 4, U8I8I32), (false, 4, 4, I8I8I32),
@@ -628,12 +610,22 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       (false, 3, 7, U4I4I32), (false, 7, 7, I4I4I32),
       (true, 0, 0, Fp8e5m2F32), (true, 4, 4, Fp8e4m3F32),
       (true, 1, 1, F16F16F32), (true, 5, 5, BF16BF16F32),
-      (true, 6, 6, TF32TF32F32), (true, 3, 3, Nvfp4F32))
-    MuxLookup(Cat(mma.isfp, mma.types1, mma.types2), MteComputeType.ComputeTypeUndef)(
+      (true, 6, 6, TF32TF32F32))
+    val unscaled = MuxLookup(Cat(mma.isfp, mma.types1, mma.types2), MteComputeType.ComputeTypeUndef)(
       encodings.collect { case (fp, a, b, op) if cuteFpeConfig.enabledOps(op) =>
         (((if (fp) 64 else 0) | (a << 3) | b).U(7.W), op.id.U(FpeOp.Width.W))
       })
-
+    val scaledEncodings = Seq(
+      AmuScaleType.Nvfp4     -> Nvfp4F32,
+      AmuScaleType.Mxfp4     -> Mxfp4F32,
+      AmuScaleType.Mxint4    -> Mxint4F32,
+      AmuScaleType.Mxfp8E5M2 -> Mxfp8e5m2F32,
+      AmuScaleType.Mxfp8E4M3 -> Mxfp8e4m3F32)
+    val scaled = MuxLookup(mma.types1, MteComputeType.ComputeTypeUndef)(
+      scaledEncodings.collect { case (code, op) if cuteFpeConfig.enabledOps(op) =>
+        code.U -> op.id.U(FpeOp.Width.W)
+      })
+    Mux(mma.blockScaled, scaled, unscaled)
   }
 
   if (EnableMatrixPrefetch) {
@@ -722,10 +714,10 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     cfg.Tensor.widths := issueLsu.widths
     cfg.Tensor.rowElements := Mux(trSwapDims, issueLsu.row, issueLsu.column)
     cfg.MatrixRegTensor_M := Mux(trSwapDims, issueLsu.column, issueLsu.row)
-    cfg.MatrixRegTensor_K := issuePayload.trLoadBeats
-    cfg.Tensor.K_Beat_Count := issuePayload.trLoadBeats
-    cfg.Tensor.TailByteMask := issuePayload.trTailBytes
-    cfg.Tensor.HasTail := issuePayload.trTailBytes.orR
+    cfg.MatrixRegTensor_K := issuePayload.loadBeats
+    cfg.Tensor.K_Beat_Count := issuePayload.loadBeats
+    cfg.Tensor.TailByteMask := issuePayload.loadTailBytes
+    cfg.Tensor.HasTail := issuePayload.loadTailBytes.orR
     cfg.Tensor.oddE4Tail := issuePayload.trOddTail
   }
 
@@ -734,22 +726,39 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.trStorer0.command.bits.regId := issueLsu.ms(1, 0)
   io.trStorer0.command.bits.base := issueLsu.baseAddr
   io.trStorer0.command.bits.stride := issueLsu.stride
-  // Both A and B stores use trStorer0. B packets are K/N; TR images are N/K.
-  io.trStorer0.command.bits.rows := Mux(issueLsu.isB, issueLsu.column, issueLsu.row)
-  io.trStorer0.command.bits.columns := Mux(issueLsu.isB, issueLsu.row, issueLsu.column)
+  // TS0 and SS0 share the TR read dependency and completion tracker.
+  // Only data B arrives as K/N. Scale commands already carry rows/groups.
+  val swapStoreDims = issueLsu.isB && !issueLsu.isScale
+  io.trStorer0.command.bits.rows := Mux(swapStoreDims, issueLsu.column, issueLsu.row)
+  io.trStorer0.command.bits.columns := Mux(swapStoreDims, issueLsu.row, issueLsu.column)
   io.trStorer0.command.bits.widths := issueLsu.widths
   io.trStorer0.command.bits.transpose := issueLsu.transpose
+
+  val issueZeroTr = issueSlot.opKind === TaskCtrlOpKind.ZeroTr
+  for (((port, _), i) <- scaleLoaders.zipWithIndex) {
+    val selected = scaleReady(i) && !scaleReady.take(i).foldLeft(false.B)(_ || _)
+    port.command.valid := issueFire && (issueZeroTr || issueSlot.opKind === TaskCtrlOpKind.ScaleLoad) && selected
+    val c = port.command.bits
+    c.regId := Mux(issueZeroTr, issueArith.md, issueLsu.ms)
+    c.base := issueLsu.baseAddr
+    c.stride := issueLsu.stride
+    c.transpose := !issueZeroTr && issueLsu.transpose
+    c.zero := issueZeroTr
+    c.rows := Mux(issueZeroTr, Tensor_MN.U, issueLsu.row)
+    c.groups := Mux(issueZeroTr, cuteMatrixExtension.scaleRowBytes(Tensor_K).U, issueLsu.column)
+    c.pc.zip(issueCtrl.pc).foreach { case (dst, src) => dst := src }
+    c.coreid.zip(issueCtrl.coreid).foreach { case (dst, src) => dst := src }
+  }
 
   when(issueFire) {
     switch(issueSlot.opKind) {
       is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB, TaskCtrlOpKind.ZeroTr) {
-        val zero = issueSlot.opKind === TaskCtrlOpKind.ZeroTr
-        val regId = Mux(zero, issueArith.md(1, 0), issueLsu.ms(1, 0))
+        val regId = Mux(issueZeroTr, issueArith.md(1, 0), issueLsu.ms(1, 0))
         val isB = issueSlot.opKind === TaskCtrlOpKind.LoadB
         for ((cfg, unit) <- Seq(io.trLoader0Config, io.trLoader1Config).zipWithIndex) {
-          cfg.LoadTaskInfo.Is_FullLoad := !zero
-          cfg.LoadTaskInfo.Is_ZeroLoad := zero
-          when (zero) {
+          cfg.LoadTaskInfo.Is_FullLoad := !issueZeroTr
+          cfg.LoadTaskInfo.Is_ZeroLoad := issueZeroTr
+          when (issueZeroTr) {
             cfg.Tensor.widths := Bundles.MSew.e8
             cfg.MatrixRegTensor_M := cuteParams.Tensor_MN.U
             cfg.MatrixRegTensor_K := (cuteParams.Tensor_K / ReduceWidthByte).U
@@ -758,7 +767,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
           cfg.PrefetchTaskId.foreach(_ := issuePayload.seqId)
           cfg.PrefetchStream.foreach(_ := Mux(isB, MatrixPrefetchStream.b, MatrixPrefetchStream.a))
           cfg.Conherent := true.B
-          cfg.Is_Transpose := !zero && issueLsu.transpose
+          cfg.Is_Transpose := !issueZeroTr && issueLsu.transpose
           cfg.MicroTaskValid := (if (unit == 1) issueTrLoader1 else !issueTrLoader1)
           cfg.pc.zip(issueCtrl.pc).foreach { case (to, from) => to := from }
           cfg.coreid.zip(issueCtrl.coreid).foreach { case (to, from) => to := from }
@@ -770,9 +779,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
           event.regId := regId
           event.fifoIdx := issuePayload.fifoIdx
           event.needMask := Mux(issueTrLoader1, "b010".U, "b001".U)
-          event.row := Mux(zero, 0.U, issueLsu.row)
-          event.column := Mux(zero, 0.U, issueLsu.column)
-          event.transpose := !zero && issueLsu.transpose
+          event.row := Mux(issueZeroTr, 0.U, issueLsu.row)
+          event.column := Mux(issueZeroTr, 0.U, issueLsu.column)
+          event.transpose := !issueZeroTr && issueLsu.transpose
           event.isAcc := false.B
           event.slotId := issueSlotIdx
           event.seqId := issuePayload.seqId
@@ -785,14 +794,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         val regIdx = issueLsu.ms(1, 0)
         val matrixDimM = Mux(issueLsu.transpose, issueLsu.column, issueLsu.row)
         val matrixDimN = Mux(issueLsu.transpose, issueLsu.row, issueLsu.column)
-        val nVal = loadBeatCount(matrixDimN, issueLsu.widths)
+        val nVal = issuePayload.loadBeats
 
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_Stride_M := issueLsu.stride
         io.accMemoryConfig.ApplicationTensor_C.BlockTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.dataType := loadDataType(issueLsu.widths)
-        io.accMemoryConfig.ApplicationTensor_C.HasTail := loadHasTail(matrixDimN, issueLsu.widths)
-        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := loadTailByteMask(matrixDimN, issueLsu.widths)
+        io.accMemoryConfig.ApplicationTensor_C.HasTail := issuePayload.loadTailBytes.orR
+        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := issuePayload.loadTailBytes
         io.accMemoryConfig.ApplicationTensor_C.N_Beat_Count := nVal
         io.accMemoryConfig.Conherent := true.B
         io.accMemoryConfig.LoadTaskInfo.Is_FullLoad := true.B
@@ -919,23 +928,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
           io.CDC_MicroTask_Config.coreid.get := issueCtrl.coreid.get
         }
 
-        io.ASC_MicroTask_Config.foreach { cfg =>
-          cfg.MatrixRegTensor_M := mVal
-          cfg.MatrixRegTensor_N := nVal
-          cfg.MatrixRegTensor_K := kVal / ReduceWidthByte.U
-          cfg.MatrixRegId := aReg
-          cfg.computeType := mmaComputeType
-          cfg.MicroTaskValid := cuteFpeConfig.needsScale(mmaComputeType)
-        }
-        io.BSC_MicroTask_Config.foreach { cfg =>
-          cfg.MatrixRegTensor_M := mVal
-          cfg.MatrixRegTensor_N := nVal
-          cfg.MatrixRegTensor_K := kVal / ReduceWidthByte.U
-          cfg.MatrixRegId := bReg
-          cfg.computeType := mmaComputeType
-          cfg.MicroTaskValid := cuteFpeConfig.needsScale(mmaComputeType)
-        }
-
         io.MTE_MicroTask_Config.MicroTaskValid := true.B
         io.MTE_MicroTask_Config.computeType := mmaComputeType
 
@@ -1038,6 +1030,17 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   // ===================== State update: done -> retire -> enqueue -> issue =====================
+  for ((port, fu) <- scaleLoaders) {
+    when(port.command.fire) {
+      fu.busy := true.B
+      fu.ownerSlot := issueSlotIdx
+    }
+    when(port.done.fire) {
+      fu.busy := false.B
+      slots(fu.ownerSlot).completed := true.B
+    }
+  }
+
   when(trLoader0Done) {
     val owner = fuTrLoader0.ownerSlot
     assert(slots(owner).valid, "TaskController: trLoader0 owner slot invalid on done")
@@ -1186,26 +1189,31 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val trTailNibbles = TrElementWidth.select(deqLsu.widths) { bits =>
       (trRowElements.pad(nibbleOffsetBits) << log2Ceil(bits / 4))(nibbleOffsetBits - 1, 0)
     }
-    when(deqIsLoad && !deqLsu.isacc) {
-      newPayload.trLoadBeats := trFullBeats +& trTailNibbles.orR
+    when(deqIsLoad && deqLsu.isacc) {
+      val inner = Mux(deqLsu.transpose, deqLsu.row, deqLsu.column)
+      newPayload.loadBeats := loadBeatCount(inner, deqLsu.widths)
+      newPayload.loadTailBytes := loadByteCount(inner, deqLsu.widths)(log2Ceil(outsideDataWidthByte) - 1, 0)
+    }.elsewhen(deqIsLoad) {
+      newPayload.loadBeats := trFullBeats +& trTailNibbles.orR
       newPayload.trOddTail := trTailNibbles(0)
-      newPayload.trTailBytes := (trTailNibbles >> 1) +& trTailNibbles(0)
+      newPayload.loadTailBytes := (trTailNibbles >> 1) +& trTailNibbles(0)
     }
     newPayload.seqId := seqIdAlloc
-    newPayload.fifoIdx := 0.U
-
-    when(
-      deqOpKind === TaskCtrlOpKind.LoadA ||
-      deqOpKind === TaskCtrlOpKind.LoadB ||
-      deqOpKind === TaskCtrlOpKind.LoadC ||
-      deqOpKind === TaskCtrlOpKind.ZeroAcc ||
-      deqOpKind === TaskCtrlOpKind.ZeroTr
-    ) {
-      newPayload.fifoIdx := loadFifoIdxAlloc
-    }.elsewhen(deqOpKind === TaskCtrlOpKind.Compute) {
-      newPayload.fifoIdx := computeIssueIdx
-    }.elsewhen(deqOpKind === TaskCtrlOpKind.Store) {
-      newPayload.fifoIdx := storeIssueIdx
+    seqIdAlloc := seqIdAlloc + 1.U
+    switch(deqOpKind) {
+      is(TaskCtrlOpKind.LoadA, TaskCtrlOpKind.LoadB, TaskCtrlOpKind.LoadC,
+         TaskCtrlOpKind.ScaleLoad, TaskCtrlOpKind.ZeroAcc, TaskCtrlOpKind.ZeroTr) {
+        newPayload.fifoIdx := loadFifoIdxAlloc
+        loadFifoIdxAlloc := loadFifoIdxAlloc + 1.U
+      }
+      is(TaskCtrlOpKind.Compute) {
+        newPayload.fifoIdx := computeIssueIdx
+        computeIssueIdx := computeIssueIdx + 1.U
+      }
+      is(TaskCtrlOpKind.Store) {
+        newPayload.fifoIdx := storeIssueIdx
+        storeIssueIdx := storeIssueIdx + 1.U
+      }
     }
 
     val touched = access.readA | access.readB | access.storeSrc | access.dst
@@ -1306,23 +1314,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     }
   }
 
-  when(enqueueFire) {
-    seqIdAlloc := seqIdAlloc + 1.U
-    when(
-      deqOpKind === TaskCtrlOpKind.LoadA ||
-      deqOpKind === TaskCtrlOpKind.LoadB ||
-      deqOpKind === TaskCtrlOpKind.LoadC ||
-      deqOpKind === TaskCtrlOpKind.ZeroAcc ||
-      deqOpKind === TaskCtrlOpKind.ZeroTr
-    ) {
-      loadFifoIdxAlloc := loadFifoIdxAlloc + 1.U
-    }.elsewhen(deqOpKind === TaskCtrlOpKind.Compute) {
-      computeIssueIdx := computeIssueIdx + 1.U
-    }.elsewhen(deqOpKind === TaskCtrlOpKind.Store) {
-      storeIssueIdx := storeIssueIdx + 1.U
-    }
-  }
-
   // ===================== Finish events (load/store) =====================
   for ((done, fu, event, enable, mask) <- Seq(
     (trLoader0Done, fuTrLoader0, loadAFinishEvent, loadAFinishEventEn, "b001".U),
@@ -1394,12 +1385,12 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val releaseFinish = CuteDifftest(new DiffAmuFinishEvent, delay = 3, dontCare = true)
     val releaseIssueOwnerSlot = issueSlotIdx
 
-    releaseFinish.coreid := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, issueCtrl.coreid.get, 0.U)
+    releaseFinish.coreid := Mux(releaseDone, issueCtrl.coreid.get, 0.U)
     releaseFinish.index := 1.U
-    releaseFinish.valid := issueFire && issueSlot.opKind === TaskCtrlOpKind.Release
-    releaseFinish.pc := Mux(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release, issueCtrl.pc.get, 0.U)
+    releaseFinish.valid := releaseDone
+    releaseFinish.pc := Mux(releaseDone, issueCtrl.pc.get, 0.U)
 
-    when(issueFire && issueSlot.opKind === TaskCtrlOpKind.Release) {
+    when(releaseDone) {
       dontTouch(releaseIssueOwnerSlot)
     }
   }
@@ -1436,7 +1427,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   } table.log(desc, enable, "StoreDescriptor", clock, reset)
 
   val mmaDoneType = decodeMmaComputeType(decodeMma(slotPayloads(fuCompute.ownerSlot).ctrl))
-  val releaseDone = issueFire && issueSlot.opKind === TaskCtrlOpKind.Release
   io.perfProbe.ownedWork := ownedWork
   io.perfProbe.retire := retireFire
   io.perfProbe.trLoader0Done := loadAFinishEventEn
