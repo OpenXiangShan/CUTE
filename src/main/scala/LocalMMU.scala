@@ -328,40 +328,4 @@ class LocalMMU()(implicit p: Parameters) extends CuteModule{
     XSPerfAccumulate("CUTE_MMU_CStore_request", countAllRequestFire(io.accStorer0Memory.Request))
     XSPerfAccumulate("CUTE_MMU_AS_rd_request", countRequestFire(io.ASLocalMMUIO.Request, req => !req.bits.RequestType_isWrite))
     XSPerfAccumulate("CUTE_MMU_BS_rd_request", countRequestFire(io.BSLocalMMUIO.Request, req => !req.bits.RequestType_isWrite))
-
-    // Observation only: count one complete MMU response per accepted request.
-    // Integrating the cycle-start outstanding count gives the SUM of request ->
-    // response handshake latencies, including response backpressure. It is not
-    // an exclusive CPU stall count; A/B/C traffic and computation can overlap.
-    // A and B label the two physical TR load ports.
-    val memoryStreams = Seq(
-        "A" -> io.trLoader0Memory, "B" -> io.trLoader1Memory,
-        "CLoad" -> io.accLoader0Memory, "CStore" -> io.accStorer0Memory,
-        "AS" -> io.ASLocalMMUIO, "BS" -> io.BSLocalMMUIO,
-        "TrStore" -> io.trStorer0Memory
-    )
-    val streamOutstanding = memoryStreams.map { case (name, port) =>
-        val requests = PopCount(port.Request.map(_.fire))
-        val responses = PopCount(port.Response.map(_.fire))
-        val outstanding = RegInit(0.U(32.W))
-        val available = outstanding +& requests
-        assert(responses <= available, s"LocalMMU $name response without an outstanding request")
-        outstanding := available - responses
-
-        val prefix = s"CUTE_WAIT_${name}_"
-        XSPerfAccumulate(prefix + "requests", requests)
-        XSPerfAccumulate(prefix + "responses", responses)
-        XSPerfAccumulate(prefix + "outstanding_cycles", outstanding =/= 0.U)
-        XSPerfAccumulate(prefix + "outstanding_request_cycles", outstanding)
-        XSPerfAccumulate(prefix + "no_response_cycles", outstanding =/= 0.U && responses === 0.U)
-        XSPerfAccumulate(prefix + "request_blocked_cycles", port.Request.map(req => req.valid && !req.ready).reduce(_ || _))
-        XSPerfAccumulate(prefix + "response_blocked_cycles", port.Response.map(resp => resp.valid && !resp.ready).reduce(_ || _))
-        outstanding =/= 0.U
-    }
-    val anyReadOutstanding = Seq(0, 1, 2, 4, 5).map(streamOutstanding(_)).reduce(_ || _)
-    val anyReadResponse = Seq(io.trLoader0Memory, io.trLoader1Memory, io.accLoader0Memory, io.ASLocalMMUIO, io.BSLocalMMUIO)
-        .flatMap(_.Response.map(_.fire)).reduce(_ || _)
-    XSPerfAccumulate("CUTE_WAIT_read_outstanding_cycles", anyReadOutstanding)
-    XSPerfAccumulate("CUTE_WAIT_read_no_response_cycles", anyReadOutstanding && !anyReadResponse)
-    XSPerfAccumulate("CUTE_WAIT_any_memory_outstanding_cycles", streamOutstanding.reduce(_ || _))
 }

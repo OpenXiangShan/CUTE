@@ -6,7 +6,7 @@ import org.chipsalliance.cde.config._
 import freechips.rocketchip.util._
 import cute.Bundles._
 import difftest._
-import utility.{ChiselDB, XSPerfAccumulate}
+import utility.ChiselDB
 import xscache.coupledL2.prefetch.{
   MatrixPrefetchControl,
   MatrixPrefetchDesc,
@@ -490,11 +490,6 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     io.BDC_MicroTask_Config.MicroTaskReady && io.CDC_MicroTask_Config.MicroTaskReady && scaleControllersReady
 
   val readyBySlot = Wire(Vec(WinDepth, Bool()))
-  val memoryLoadMask = VecInit(slots.map(s => s.valid && (
-    s.opKind === TaskCtrlOpKind.LoadA || s.opKind === TaskCtrlOpKind.LoadB || s.opKind === TaskCtrlOpKind.LoadC
-  ))).asUInt
-  val computeLoadBlocked = Wire(Vec(WinDepth, Bool()))
-  val computeOnlyLoadBlocked = Wire(Vec(WinDepth, Bool()))
   for (i <- 0 until WinDepth) {
     val slot = slots(i)
     val payload = slotPayloads(i)
@@ -514,22 +509,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       TaskCtrlOpKind.Compute.asUInt -> (mmaPortsFree && computeReady)
     ))
     readyBySlot(i) := age < winCount && slot.valid && !slot.issued && depsReady && slotFuReady
-
-    // Count a cycle once even when several queued MMA tasks await loads.
-    // This is scheduler-visible load dependency wait with the compute FU idle,
-    // not a claim that these cycles all extend the checkpoint's critical path.
-    val incompleteDeps = slot.waitCompleteMask & (~completedVec)(WinDepth - 1, 0)
-    val unreadADeps = slot.waitReadAMask & (~readAVec)(WinDepth - 1, 0)
-    val unreadBDeps = slot.waitReadBMask & (~readBVec)(WinDepth - 1, 0)
-    val waitingForLoad = (incompleteDeps & memoryLoadMask) =/= 0.U
-    computeLoadBlocked(i) := (age < winCount && slot.valid && !slot.issued) && slot.opKind === TaskCtrlOpKind.Compute &&
-      !fuCompute.busy && waitingForLoad
-    computeOnlyLoadBlocked(i) := computeLoadBlocked(i) && slotFuReady &&
-      (incompleteDeps & (~memoryLoadMask)(WinDepth - 1, 0)) === 0.U &&
-      unreadADeps === 0.U && unreadBDeps === 0.U
   }
-  XSPerfAccumulate("CUTE_WAIT_compute_idle_load_dependency_cycles", computeLoadBlocked.asUInt.orR)
-  XSPerfAccumulate("CUTE_WAIT_compute_idle_only_load_dependency_cycles", computeOnlyLoadBlocked.asUInt.orR)
 
   // Circular oldest-first priority: search from the head to the end, then wrap.
   // Both fixed-priority searches run in parallel on physical slot indices.
@@ -1483,17 +1463,4 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   io.perfProbe.accLoader0Active := fuAccLoader0.busy
   io.perfProbe.mteActive := fuCompute.busy
   io.perfProbe.accStorer0Active := fuAccStorer0.busy
-
-  // Task latency: issue edge -> done edge, including transfer, local register
-  // work and control overhead. Keep MZERO separate from memory-reading tasks.
-  val memoryOwners = Seq(fuTrLoader0, fuTrLoader1, fuAccLoader0, fuTrStorer0, fuAccStorer0)
-  for ((name, kind) <- Seq("A" -> TaskCtrlOpKind.LoadA, "B" -> TaskCtrlOpKind.LoadB,
-    "CLoad" -> TaskCtrlOpKind.LoadC, "CStore" -> TaskCtrlOpKind.Store,
-    "ZeroAcc" -> TaskCtrlOpKind.ZeroAcc, "ZeroTr" -> TaskCtrlOpKind.ZeroTr)) {
-    val active = memoryOwners.map(fu => fu.busy && slots(fu.ownerSlot).opKind === kind).reduce(_ || _)
-    XSPerfAccumulate(s"CUTE_WAIT_${name}_task_active_cycles", active)
-    XSPerfAccumulate(s"CUTE_WAIT_${name}_tasks", issueFire && issueSlot.opKind === kind)
-  }
-  XSPerfAccumulate("CUTE_WAIT_compute_task_active_cycles", fuCompute.busy)
-  XSPerfAccumulate("CUTE_WAIT_compute_tasks", issueFire && issueSlot.opKind === TaskCtrlOpKind.Compute)
 }
