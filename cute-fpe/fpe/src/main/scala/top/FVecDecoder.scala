@@ -1,3 +1,27 @@
+/***************************************************************************************
+* SPDX-License-Identifier: Apache-2.0 AND MulanPSL-2.0
+*
+* The original OpenCUTE code is licensed under the Apache License, Version 2.0.
+* You may obtain a copy of the Apache License at:
+*          https://www.apache.org/licenses/LICENSE-2.0
+*
+* OpenXiangShan ported the SystemVerilog logic identified below to Chisel for XSAI.
+* These modifications are licensed under Mulan PSL v2.
+* You can use these modifications according to the terms and conditions of Mulan PSL v2.
+* You may obtain a copy of Mulan PSL v2 at:
+*          http://license.coscl.org.cn/MulanPSL2
+*
+* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+*
+* See the Mulan PSL v2 for more details.
+***************************************************************************************/
+
+// FVecDecoder.fp4ToInt adapts the eight-lane FP4 conversion from
+// ych-123ic's OpenCUTE SystemVerilog implementation.
+// https://github.com/OpenCUTE/cute-fpe/blob/1e95bc0152fdceffe6e7169b684b58dfe0718929/rtl/fpe/rtl/FP4toint.sv#L12-L37
+
 package cute
 
 import chisel3._

@@ -1,3 +1,28 @@
+/***************************************************************************************
+* SPDX-License-Identifier: Apache-2.0 AND MulanPSL-2.0
+*
+* The original OpenCUTE code is licensed under the Apache License, Version 2.0.
+* You may obtain a copy of the Apache License at:
+*          https://www.apache.org/licenses/LICENSE-2.0
+*
+* OpenXiangShan modified this file for XSAI.
+* These modifications are licensed under Mulan PSL v2.
+* You can use these modifications according to the terms and conditions of Mulan PSL v2.
+* You may obtain a copy of Mulan PSL v2 at:
+*          http://license.coscl.org.cn/MulanPSL2
+*
+* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+*
+* See the Mulan PSL v2 for more details.
+***************************************************************************************/
+
+// This simulation harness adapts Shiyi Wang's OpenCUTE test driver with
+// contributions from Jinpeng Ye and 256/512-bit scale handling by Yuan Bin.
+// OpenXiangShan updated the opcode mapping for XSAI.
+// https://github.com/OpenCUTE/cute-fpe/blob/11021a21193d5598a685cbf18fb0fd75c7255223/fpe/sim_main.cpp
+
 #include <verilated.h>
 #include <Vtop.h>
 #include <stdio.h>
