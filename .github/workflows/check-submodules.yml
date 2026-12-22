@@ -18,11 +18,6 @@ jobs:
         with:
           submodules: true
           fetch-depth: 0
-      - name: Check cute-fpe
-        working-directory: cute-fpe
-        run: |
-          git fetch origin refs/heads/master
-          git merge-base --is-ancestor HEAD FETCH_HEAD
       - name: Check rocket-chip
         working-directory: rocket-chip
         run: |
