@@ -57,6 +57,7 @@ class TaskControllerIO(implicit p: Parameters) extends CuteBundle {
   val accMemoryConfig = new AccMemoryTaskConfigIO
   val trStorer0 = new TrStoreControlIO
   val MTE_MicroTask_Config = new MTEMicroTaskConfigIO
+  val tailNibbles = Output(UInt(log2Ceil(2 * ReduceWidthByte).W))
   val DebugTimeStampe = Input(UInt(32.W))
   val perfProbe = Output(new TaskControllerPerfProbe)
   val matrixPrefetch = Option.when(EnableMatrixPrefetch)(Output(new MatrixPrefetchControl))
@@ -165,6 +166,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   io.MTE_MicroTask_Config.MicroTaskValid := false.B
+  io.tailNibbles := 0.U
   io.MTE_MicroTask_Config.computeType := MteComputeType.ComputeTypeUndef
   io.perfProbe := 0.U.asTypeOf(new TaskControllerPerfProbe)
   io.matrixPrefetch.foreach(_ := 0.U.asTypeOf(new MatrixPrefetchControl))
@@ -293,8 +295,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   class IssueWindowPayload(implicit p: Parameters) extends CuteBundle {
     val ctrl = new AmuCtrlIO
     val access = new RegisterAccess
-    val loadBeats = UInt(MatrixRegMaxTensorDimBitSize.W)
-    val loadTailBytes = UInt(log2Ceil(outsideDataWidthByte + 1).W)
+    // Load and compute are disjoint. Reuse the count and tail fields for K.
+    val beatsOrGroups = UInt(MatrixRegMaxTensorDimBitSize.W)
+    val tailBytesOrNibbles = UInt(log2Ceil(outsideDataWidthByte + 1).W)
     val trOddTail = Bool()
     val seqId = UInt(SeqIdWidth.W)
     val fifoIdx = UInt(4.W)
@@ -519,7 +522,9 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       TaskCtrlOpKind.Store.asUInt -> Mux(decodeLsu(payload.ctrl).isacc, accStoreReady, trStoreReady),
       TaskCtrlOpKind.Compute.asUInt -> (mmaPortsFree && computeReady)
     ))
-    readyBySlot(i) := age < winCount && slot.valid && !slot.issued && depsReady && slotFuReady
+    // Enqueue and in-order retirement maintain a contiguous circular window.
+    assert(slot.valid === (age < winCount), "issue window valid bits disagree with pointers")
+    readyBySlot(i) := slot.valid && !slot.issued && depsReady && slotFuReady
   }
 
   // Circular oldest-first priority: search from the head to the end, then wrap.
@@ -584,17 +589,18 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   val issueMma = decodeMma(issueCtrl)
   val issueArith = decodeArith(issueCtrl)
 
-  private def computeKBytes(mma: AmuMmaIO): UInt = {
+  // K is an element count. Keep the low nibble of an odd INT4 tail.
+  private def computeKNibbles(mma: AmuMmaIO): UInt = {
     val k = mma.mtilek
-    // The MMA payload encodes width in two bits and signedness/variant in bit 2.
     val unscaled = MuxLookup(mma.types1(1, 0), k)(Seq(
-      Bundles.MSew.e8 -> k,
-      Bundles.MSew.e16 -> (k << 1),
-      Bundles.MSew.e32 -> (k << 2),
-      Bundles.MSew.e4(1, 0) -> Mux(mma.isfp, k, k >> 1)
+      Bundles.MSew.e8 -> (k << 1),
+      Bundles.MSew.e16 -> (k << 2),
+      Bundles.MSew.e32 -> (k << 3)
     ))
-    Mux(mma.blockScaled, Mux(AmuScaleType.is4Bit(mma.types1), (k +& 1.U) >> 1, k), unscaled)
+    Mux(mma.blockScaled, Mux(AmuScaleType.is4Bit(mma.types1), k, k << 1), unscaled)
   }
+
+  private def computeKBytes(mma: AmuMmaIO): UInt = (computeKNibbles(mma) +& 1.U) >> 1
 
   private def loadDataType(widths: UInt): UInt = {
     MuxLookup(widths, ElementDataType.DataTypeWidth32)(Seq(
@@ -742,10 +748,10 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     cfg.Tensor.widths := issueLsu.widths
     cfg.Tensor.rowElements := Mux(trSwapDims, issueLsu.row, issueLsu.column)
     cfg.MatrixRegTensor_M := Mux(trSwapDims, issueLsu.column, issueLsu.row)
-    cfg.MatrixRegTensor_K := issuePayload.loadBeats
-    cfg.Tensor.K_Beat_Count := issuePayload.loadBeats
-    cfg.Tensor.TailByteMask := issuePayload.loadTailBytes
-    cfg.Tensor.HasTail := issuePayload.loadTailBytes.orR
+    cfg.MatrixRegTensor_K := issuePayload.beatsOrGroups
+    cfg.Tensor.K_Beat_Count := issuePayload.beatsOrGroups
+    cfg.Tensor.TailByteMask := issuePayload.tailBytesOrNibbles
+    cfg.Tensor.HasTail := issuePayload.tailBytesOrNibbles.orR
     cfg.Tensor.oddE4Tail := issuePayload.trOddTail
   }
 
@@ -822,14 +828,14 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         val regIdx = issueLsu.ms(1, 0)
         val matrixDimM = Mux(issueLsu.transpose, issueLsu.column, issueLsu.row)
         val matrixDimN = Mux(issueLsu.transpose, issueLsu.row, issueLsu.column)
-        val nVal = issuePayload.loadBeats
+        val nVal = issuePayload.beatsOrGroups
 
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.ApplicationTensor_C_Stride_M := issueLsu.stride
         io.accMemoryConfig.ApplicationTensor_C.BlockTensor_C_BaseVaddr := issueLsu.baseAddr
         io.accMemoryConfig.ApplicationTensor_C.dataType := loadDataType(issueLsu.widths)
-        io.accMemoryConfig.ApplicationTensor_C.HasTail := issuePayload.loadTailBytes.orR
-        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := issuePayload.loadTailBytes
+        io.accMemoryConfig.ApplicationTensor_C.HasTail := issuePayload.tailBytesOrNibbles.orR
+        io.accMemoryConfig.ApplicationTensor_C.TailByteMask := issuePayload.tailBytesOrNibbles
         io.accMemoryConfig.ApplicationTensor_C.N_Beat_Count := nVal
         io.accMemoryConfig.Conherent := true.B
         io.accMemoryConfig.LoadTaskInfo.Is_FullLoad := true.B
@@ -923,7 +929,8 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         val cReg = issueMma.md(1, 0)
         val mVal = issueMma.mtilem
         val nVal = issueMma.mtilen
-        val kVal = computeKBytes(issueMma)
+        val groups = issuePayload.beatsOrGroups
+        io.tailNibbles := issuePayload.tailBytesOrNibbles
         val mmaComputeType = decodeMmaComputeType(issueMma)
 
         io.ADC_MicroTask_Config.MicroTaskValid := true.B
@@ -933,21 +940,21 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         io.ADC_MicroTask_Config.dataType := ElementDataType.DataTypeWidth8
         io.ADC_MicroTask_Config.MatrixRegTensor_M := mVal
         io.ADC_MicroTask_Config.MatrixRegTensor_N := nVal
-        io.ADC_MicroTask_Config.MatrixRegTensor_K := kVal / ReduceWidthByte.U
+        io.ADC_MicroTask_Config.MatrixRegTensor_K := groups
         io.ADC_MicroTask_Config.MatrixRegId := aReg
         io.ADC_MicroTask_Config.Is_Transpose := false.B
 
         io.BDC_MicroTask_Config.dataType := ElementDataType.DataTypeWidth8
         io.BDC_MicroTask_Config.MatrixRegTensor_M := mVal
         io.BDC_MicroTask_Config.MatrixRegTensor_N := nVal
-        io.BDC_MicroTask_Config.MatrixRegTensor_K := kVal / ReduceWidthByte.U
+        io.BDC_MicroTask_Config.MatrixRegTensor_K := groups
         io.BDC_MicroTask_Config.MatrixRegId := bReg
         io.BDC_MicroTask_Config.Is_Transpose := false.B
 
         io.CDC_MicroTask_Config.ApplicationTensor_C.dataType := ElementDataType.DataTypeWidth32
         io.CDC_MicroTask_Config.MatrixRegTensor_M := mVal
         io.CDC_MicroTask_Config.MatrixRegTensor_N := nVal
-        io.CDC_MicroTask_Config.MatrixRegTensor_K := kVal / ReduceWidthByte.U
+        io.CDC_MicroTask_Config.MatrixRegTensor_K := groups
         io.CDC_MicroTask_Config.MatrixRegId := cReg
         io.CDC_MicroTask_Config.Is_Transpose := false.B
         io.CDC_MicroTask_Config.Is_AfterOps_Tile := false.B
@@ -966,7 +973,7 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
         computeIssueEvent.fifoIdx := issuePayload.fifoIdx
         computeIssueEvent.mtilem := mVal
         computeIssueEvent.mtilen := nVal
-        computeIssueEvent.mtilek := kVal
+        computeIssueEvent.mtilek := computeKBytes(issueMma)
         computeIssueEvent.isMma := true.B
         computeIssueEvent.isFp := issueMma.isfp
         computeIssueEvent.slotId := issueSlotIdx
@@ -1217,14 +1224,21 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
     val trTailNibbles = TrElementWidth.select(deqLsu.widths) { bits =>
       (trRowElements.pad(nibbleOffsetBits) << log2Ceil(bits / 4))(nibbleOffsetBits - 1, 0)
     }
-    when(deqIsLoad && deqLsu.isacc) {
+    when(deqIsMma) {
+      val kNibbles = computeKNibbles(deqMma)
+      val groupShift = log2Ceil(2 * ReduceWidthByte)
+      val tail = kNibbles(groupShift - 1, 0)
+      require(groupShift <= newPayload.tailBytesOrNibbles.getWidth)
+      newPayload.beatsOrGroups := (kNibbles >> groupShift) +& tail.orR
+      newPayload.tailBytesOrNibbles := tail
+    }.elsewhen(deqIsLoad && deqLsu.isacc) {
       val inner = Mux(deqLsu.transpose, deqLsu.row, deqLsu.column)
-      newPayload.loadBeats := loadBeatCount(inner, deqLsu.widths)
-      newPayload.loadTailBytes := loadByteCount(inner, deqLsu.widths)(log2Ceil(outsideDataWidthByte) - 1, 0)
+      newPayload.beatsOrGroups := loadBeatCount(inner, deqLsu.widths)
+      newPayload.tailBytesOrNibbles := loadByteCount(inner, deqLsu.widths)(log2Ceil(outsideDataWidthByte) - 1, 0)
     }.elsewhen(deqIsLoad) {
-      newPayload.loadBeats := trFullBeats +& trTailNibbles.orR
+      newPayload.beatsOrGroups := trFullBeats +& trTailNibbles.orR
       newPayload.trOddTail := trTailNibbles(0)
-      newPayload.loadTailBytes := (trTailNibbles >> 1) +& trTailNibbles(0)
+      newPayload.tailBytesOrNibbles := (trTailNibbles >> 1) +& trTailNibbles(0)
     }
     newPayload.seqId := seqIdAlloc
     seqIdAlloc := seqIdAlloc + 1.U

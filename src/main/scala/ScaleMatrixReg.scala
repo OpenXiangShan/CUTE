@@ -12,6 +12,7 @@ private[cute] class ScaleReadPosition(implicit p: Parameters) extends CuteBundle
 
 private[cute] class ScaleBankWrite(depth: Int, wordBytes: Int) extends Bundle {
     val address = UInt(log2Ceil(depth).max(1).W)
+    val enabled = Bool()
     val mask = UInt(wordBytes.W)
     val data = UInt((wordBytes * 8).W)
 }
@@ -64,7 +65,7 @@ private[cute] final class ScaleXorLayout(implicit val p: Parameters) extends CUT
             }
         }
         val start = Mux(pos.vertical, low(pos.row, height), low(pos.group, width))
-        val end = start +& pos.count
+        val end = pos.limit
         val wordIndex = wordRow(pos.row)
         val columnIndex = wordCol(pos.group)
         val code = Mux(pos.vertical, columnIndex, reverse(wordIndex))
@@ -83,15 +84,22 @@ private[cute] final class ScaleXorLayout(implicit val p: Parameters) extends CUT
                 val value = Mux(pos.packed, bytes(packed % beat), Mux(pos.vertical, bytes(y % beat), bytes(x % beat)))
                 enable -> value
             }
-            Cat(VecInit(lanes.map(_._1)).asUInt, VecInit(lanes.map(_._2)).asUInt)
+            val mask = VecInit(lanes.map(_._1)).asUInt
+            Cat(mask, VecInit(lanes.map(_._2)).asUInt)
         }
-        val routed = TrXorExchange.line(payload, code)
+        // A bank is active iff any byte of the original word is active.
+        // Evaluate this before the XOR and the register-owner selection.
+        val masks = payload.map(_ >> (8 * wordBytes))
+        val enabled = TrXorExchange.direct(masks.map(_.orR.asUInt), code)
+        val routedMasks = TrXorExchange.direct(masks, code)
+        val routedData = TrXorExchange.line(payload.map(_(8 * wordBytes - 1, 0)), code)
         val writes = Wire(Vec(banks, new ScaleBankWrite(depth, wordBytes)))
         for ((write, b) <- writes.zipWithIndex) {
             val row = Mux(pos.vertical, reverse(b.U ^ columnIndex), wordIndex)
             write.address := address(period(pos.row, pos.group), row)
-            write.mask := routed(b) >> (8 * wordBytes)
-            write.data := routed(b)
+            write.enabled := enabled(b).asBool
+            write.mask := routedMasks(b)
+            write.data := routedData(b)
         }
         writes
     }
@@ -172,7 +180,8 @@ private[cute] class ScaleMatrixReg(implicit p: Parameters) extends CuteModule {
         val sram = Module(new SRAMTemplate(gen = UInt(8.W), set = depth, way = wordBytes,
             singlePort = true, latency = 1, hasMbist = false, hasSramCtl = false,
             suffix = Some("cute_scale"))).suggestName(s"scale_bank_${b}")
-        sram.io.w.req.valid := io.write.valid && write.mask.orR
+        when (io.write.valid) { assert(write.enabled === write.mask.orR) }
+        sram.io.w.req.valid := io.write.valid && write.enabled
         sram.io.w.req.bits.setIdx := write.address
         sram.io.w.req.bits.waymask.foreach(_ := write.mask)
         sram.io.w.req.bits.data := write.data.asTypeOf(Vec(wordBytes, UInt(8.W)))

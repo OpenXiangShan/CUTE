@@ -33,6 +33,7 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
         val LocalMMUIO = Flipped(new LocalMMUIO)
         val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
         val writing = Output(Bool())
+        val exchange = Option.when(lanes == 1)(Output(UInt(log2Ceil(outsideDataWidthByte / 4).W)))
         val lines = Vec(lanes, Decoupled(new TrLineWrite(Tensor_MN, Tensor_K, outsideDataWidthByte)))
         val perfProbe = Output(new TrLoadPerfProbe)
     })
@@ -111,13 +112,17 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
             if (lanes == 1) {
                 val issued = Wire(chiselTypeOf(pos))
                 issued.fromMemory(memoryRow, beat, transpose, sew, outsideDataWidthByte)
+                val layout = new TrXorLayout(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, outsideDataWidthByte)
+                val issuedCode = new TrLineRoute(layout, issued).code
                 val tag = Wire(new Bundle {
+                    val exchange = chiselTypeOf(issuedCode)
                     val last = Bool()
                     val row = chiselTypeOf(pos.row)
                     val column = chiselTypeOf(pos.column)
                     val route = chiselTypeOf(location)
                 })
                 require(tag.getWidth <= 60)
+                tag.exchange := issuedCode
                 tag.last := beat === beats - 1.U
                 tag.row := issued.row
                 tag.column := issued.column
@@ -128,6 +133,9 @@ private[cute] abstract class TrLineLoader(val unit: Int, val lanes: Int)(implici
                 pos.sew := sew
                 pos.row := Mux(zero, issued.row, ret.row)
                 pos.column := Mux(zero, issued.column, ret.column)
+                // The low route field stays unchanged. Return the alignment
+                // control with its line, including out-of-order responses.
+                io.exchange.get := Mux(zero, issuedCode, ret.exchange)
                 tail := ret.last
             } else {
                 require(location.getWidth <= 60)
