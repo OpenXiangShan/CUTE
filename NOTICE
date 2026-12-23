@@ -1,0 +1,61 @@
+CUTE for XSAI
+=============
+
+OpenCUTE
+--------
+
+The CUTEv2 matrix engine and its mixed-precision processing element originate
+in OpenCUTE/CUTE and OpenCUTE/cute-fpe. We thank Jinpeng Ye and Bin Yuan for
+their work on CUTEv2, Shiyi Wang and Jinpeng Ye for the original Chisel FPE
+and reference code, Yuan Bin for the simulation driver's support for two
+reduction widths, and the other OpenCUTE contributors.
+
+The repositories share history through the following revisions.
+
+  https://github.com/OpenCUTE/CUTE/commit/d6569cedde99f5cb4ae954504812c88cc2268673
+  https://github.com/OpenCUTE/cute-fpe/commit/df70827ef5c6147c63289f7f6a1a80a1c3436e23
+
+We thank ych-123ic for the SystemVerilog FPE and for co-authoring its Chisel
+port. CmpTree.scala, FVecDecoder.scala and MACPipes.scala identify the
+corresponding SystemVerilog modules. The Chisel port and the matching
+SystemVerilog sources are available at
+
+  https://github.com/OpenXiangShan/CUTEFPE/commit/8ec07c0127385c6dc3db5f7aa5dd2edb3b15c364
+  https://github.com/OpenCUTE/cute-fpe/tree/1e95bc0152fdceffe6e7169b684b58dfe0718929/rtl/fpe/rtl
+
+OpenCUTE's Apache License 2.0 applies to its original code, including the
+historical code used here. The upstream license texts are available at
+
+  https://github.com/OpenCUTE/CUTE/blob/ef7a1992d0ea9ab99a20eafbd651e15276b4dbc1/LICENSE
+  https://github.com/OpenCUTE/cute-fpe/blob/fab6ab9c9467b49704f7c0838888ed8e04d1f6cf/LICENSE
+
+OpenXiangShan
+-------------
+
+OpenXiangShan modified the matrix engine for XSAI, including instruction
+issue, register storage, memory access and cache integration. FPE changes
+include a configurable Chisel datapath, pipeline retiming and opcode mapping.
+The FPE sources, test harness and reference code were brought into cute-fpe/
+from the following revision. Earlier contributor history remains available at
+
+  https://github.com/OpenXiangShan/CUTEFPE/tree/343b01e8dd7c482c4f42cc27c16716d1baaa5f37
+
+License coverage
+----------------
+
+* OpenXiangShan's own contributions are licensed under Mulan PSL v2 (LICENSE).
+  In files derived from OpenCUTE, the original portions retain Apache License
+  2.0 (LICENSES/Apache-2.0.txt) and the modifications carry Mulan PSL v2.
+  The combined files require compliance with both licenses.
+* The root build.sbt and cute-fpe/.gitignore come from the shared revisions
+  above. The reference sources in cute-fpe/ccode/, the two header links in
+  cute-fpe/fpe/ and cute-fpe/fpe/input.vc match OpenCUTE/cute-fpe revision
+  11021a21193d5598a685cbf18fb0fd75c7255223. OpenXiangShan added attribution
+  headers to the reference sources and root build.sbt. These files retain
+  the Apache License 2.0.
+* cute-fpe/fpe/Makefile and Makefile_obj retain Wilson Snyder's 2020
+  Verilator example dedication under CC0 1.0 (LICENSES/CC0-1.0).
+* scripts/vlsi_mem_gen retains the notices of the Regents of the University
+  of California and SiFive, Inc. See LICENSES/LICENSE.Berkeley and
+  LICENSES/LICENSE.SiFive.
+* The rocket-chip, utility and XSAICache submodules carry their own licenses.

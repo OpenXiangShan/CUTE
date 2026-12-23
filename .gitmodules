@@ -1,6 +1,3 @@
-[submodule "cute-fpe"]
-	path = cute-fpe
-	url = https://github.com/OpenXiangShan/CUTEFPE.git
 [submodule "rocket-chip"]
 	path = rocket-chip
 	url = https://github.com/OpenXiangShan/rocket-chip.git

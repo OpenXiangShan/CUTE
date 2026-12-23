@@ -4,7 +4,7 @@
           - src/main/scala/MatrixTE.scala
           - src/main/scala/[ABC]DataController.scala
           - src/main/scala/[AB]ScaleController.scala
-          - cute-fpe
+          - cute-fpe/**
 
 "module: memory":
   - changed-files:
@@ -69,7 +69,6 @@ documentation:
   - changed-files:
       - any-glob-to-any-file:
           - .gitmodules
-          - cute-fpe
           - rocket-chip
           - utility
           - XSAICache
