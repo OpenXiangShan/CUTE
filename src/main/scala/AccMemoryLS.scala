@@ -518,7 +518,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                 }
 
                 // Count a response once its last fragment has been written.
-                val Current_Fill_MReg_Time = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(0.U(2.W))))
+                val completedFills = WireInit(VecInit(Seq.fill(AccMatrixRegNBanks)(false.B)))
                 when(IsLoadTranspose) {
                     HasScarhpadWrite := MReg_Fill_Table_Not_Empty
                     when(MReg_Fill_Table_Not_Empty && io.ToMatrixRegIO.LoadReadWriteResponse(MatrixRegTaskType.WriteFromMemoryLoaderIndex)) {
@@ -531,7 +531,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                         val tail = MReg_Fill_Table_IsTail(CurrentFIFOIndex)
                         val last = if (MAX_Fill_Times <= 2) true.B else
                             remaining <= 2.U || (tail && TailByteMask <= (fillSlot +& 2.U) * AccMatrixRegEntryByteSize.U)
-                        Current_Fill_MReg_Time(0) := last.asUInt
+                        completedFills(0) := last
                         for (slot <- 0 until (2 min MAX_Fill_Times); bank <- 0 until AccMatrixRegNBanks) {
                             val chunk = fillSlot + slot.U
                             val elem = (chunk * AccMatrixRegNBanks.U + bank.U)(log2Ceil(words.length) - 1, 0)
@@ -559,7 +559,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                                 // FIFO already identifies a complete, live entry in this case.
                                 val remaining = MReg_Fill_Table_Time(CurrentFIFOIndex)
                                 val lastPair = if (MAX_Fill_Times <= 2) true.B else remaining <= 2.U
-                                Current_Fill_MReg_Time(i) := lastPair.asUInt
+                                completedFills(i) := lastPair
                                 val MatrixRegWriteRequest = io.ToMatrixRegIO.WriteRequestToMatrixReg
                                 val FIFOData = WireInit((VecInit(Seq.fill(MAX_Fill_Times)(0.U((8*AccMatrixRegEntryByteSize).W)))))
                                 val fillSlot = MAX_Fill_Times.U - remaining
@@ -609,8 +609,12 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     }
                 }
 
-                val Current_Load_Fill_Size = WireInit(0.U(log2Ceil(2 * AccMatrixRegNBanks + 1).W))
-                Current_Load_Fill_Size := Current_Fill_MReg_Time.reduce(_ +& _)
+                // Every bank retires at most one response. Keep the shared grant
+                // out of the population count when a response fits one grant.
+                val Current_Load_Fill_Size = if (MAX_Fill_Times <= 2) {
+                    val grant = io.ToMatrixRegIO.LoadReadWriteResponse(MatrixRegTaskType.WriteFromMemoryLoaderIndex)
+                    Mux(IsLoadTranspose, completedFills.head.asUInt, Mux(grant, PopCount(Bank_Fill_Valid), 0.U))
+                } else PopCount(completedFills)
 
                 TotalLoadSize := TotalLoadSize + Current_Load_Fill_Size
 

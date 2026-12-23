@@ -624,6 +624,8 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     MTE.io.MatrixD <> CDC.io.ResultMatrix_D
     MTE.io.ConfigInfo <> TaskCtrl.io.MTE_MicroTask_Config
     MTE.io.DebugInfo.DebugTimeStampe := DebugTimeStampe
+    ADC.io.block := CDC.io.block
+    BDC.io.block := CDC.io.block
     ADC.io.ComputeGo := MTE.io.ComputeGo
     BDC.io.ComputeGo := MTE.io.ComputeGo
     CDC.io.ComputeGo := MTE.io.ComputeGo
@@ -674,7 +676,8 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     val writeRouters = trLoaders.map { loader =>
         val lanes = loader.io.lines.length
         val w = Module(new TrLineWriteRouter(Tensor_MN, Tensor_K, Matrix_MN, ReduceWidthByte, lanes,
-            bankedInputs = lanes == 8, beatBytes = outsideDataWidthByte))
+            bankedInputs = lanes == 8, beatBytes = outsideDataWidthByte, predecoded = lanes == 1))
+        w.io.exchange.zip(loader.io.exchange).foreach { case (dst, src) => dst := src }
         w.io.heads <> loader.io.lines
         w.io.enable := true.B
         w
@@ -694,12 +697,23 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     val trReadRouter = Module(new TrMatrixRegReadPortRouter)
     val trReaders = Seq(ADC.io.FromMatrixRegIO, BDC.io.FromMatrixRegIO)
     val trReaderIds = Seq(ADC.io.MatrixRegId, BDC.io.MatrixRegId)
-    // Decode the next bank group while MTE resolves the operand handshake.
-    // The router records a return only when both sides accept the read.
-    val pendingReads = Seq(ADC.io.readPending, BDC.io.readPending)
+    // Predecode K in the init cycle. A zero remainder means a full final group.
+    // Sample the mask with the read, before coordinates advance to the next block.
+    val compute = TaskCtrl.io.MTE_MicroTask_Config
+    val tail = RegEnable(TaskCtrl.io.tailNibbles, compute.MicroTaskValid)
+    val tailMask = RegEnable(VecInit((0 until 2 * ReduceWidthByte).map(i =>
+        !tail.orR || i.U < tail)).asUInt, RegNext(compute.MicroTaskValid, false.B))
+    val block = CDC.io.block
+    val readFire = block.valid && MTE.io.ComputeGo
+    val nibbleMask = RegEnable(Mux(block.bits.lastK, tailMask, Fill(2 * ReduceWidthByte, true.B)), readFire)
+    val vectorMask = FillInterleaved(4, nibbleMask)
+    // Route before ComputeGo resolves, then gate both SRAM issue and return ownership.
     for (c <- trReaders.indices) {
         trReadRouter.io.clients(c) <> trReaders(c)
-        trReadRouter.io.clients(c).BankAddr.valid := pendingReads(c)
+        trReadRouter.io.clients(c).BankAddr.valid := block.valid
+        for ((dest, data) <- trReaders(c).Data.bits.zip(trReadRouter.io.clients(c).Data.bits)) {
+            dest := data & vectorMask
+        }
         trReadRouter.io.regIds(c) := trReaderIds(c)
     }
     for (r <- 0 until TrMatrixRegCount) {
@@ -716,7 +730,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
         val storeSelect = UIntToOH(ss.io.regId, TrMatrixRegCount)
         val storeOwner = RegEnable(storeSelect, ss.io.read.valid)
         ss.io.data := Mux1H(storeOwner, regs.map(_.io.storeData))
-        val compute = TaskCtrl.io.MTE_MicroTask_Config
         val kind = RegEnable(compute.computeType, compute.MicroTaskValid)
         val count = ScaleVecWidth(kind)
         val active = cuteFpeConfig.needsScale(kind)
@@ -737,6 +750,14 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
             reg.io.read.bits.row := addr.row
             reg.io.read.bits.group := addr.k * count
         }
+        // Keep the full group stride. A scale participates iff its first
+        // data nibble is active, including a partially populated group.
+        val scaleMask = VecInit((0 until ScaleWidth / 8).map { j =>
+            val used = Seq(16, 32, 64).filter(step => j * step < 2 * ReduceWidthByte).map { step =>
+                count === (2 * ReduceWidthByte / step).U && nibbleMask(j * step)
+            }.reduce(_ || _)
+            Fill(8, used)
+        }).asUInt
         for ((out, i) <- Seq(MTE.io.ScaleA.get, MTE.io.ScaleB.get).zipWithIndex) {
             val hits = readHits(i)
             val response = RegNext(hits, 0.U.asTypeOf(hits))
@@ -744,8 +765,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
             val perRow = cuteMatrixExtension.scaleRowBytes(Tensor_K) / ReduceGroupSize
             val shift = if (perRow == 1) 0.U else first(log2Ceil(perRow)-1, 0) << 3
             val lanes = Mux1H(response, regs.map(_.io.data))
-            val mask = VecInit((0 until ScaleWidth / 8).map(j => Fill(8, j.U < count))).asUInt
-            val bits = VecInit(lanes.map(v => (v >> shift) & mask)).asUInt
+            val bits = VecInit(lanes.map(v => (v >> shift) & scaleMask)).asUInt
             val returned = response.asUInt.orR
             val hold = RegEnable(bits, returned && !out.ready)
             val held = RegInit(false.B)

@@ -24,6 +24,7 @@ private[cute] class ScaleTransferPort(implicit p: Parameters) extends CuteBundle
 
 /** RequestSourceID preserves the fragment coordinates across out-of-order responses. */
 private[cute] class ScaleLoadTag(coordinateBits: Int, offsetBits: Int) extends Bundle {
+    val limit = UInt((offsetBits + 1).W)
     val lineBase = UInt(offsetBits.W)
     val outer = UInt(coordinateBits.W)
     val inner = UInt(coordinateBits.W)
@@ -36,6 +37,7 @@ private[cute] class ScaleFragment(rows: Int, groups: Int, beat: Int) extends Bun
     val group = UInt(log2Ceil(groups).max(1).W)
     val vertical = Bool()
     val packed = Bool()
+    val limit = UInt(log2Ceil(beat + 1).W)
     val count = UInt(log2Ceil(beat + 1).W)
     val data = UInt((8 * beat).W)
 }
@@ -129,6 +131,10 @@ private[cute] class ScaleLoaderLegacy(unit: Int)(implicit p: Parameters) extends
     tag.inner := inner
     tag.offset := offset
     tag.count := count
+    // Carry the exclusive end of the fragment with the request. The row
+    // boundary and the line boundary are independent of the response grant.
+    private def limit(col: UInt, size: UInt): UInt = layout.low(col, beat) +& size
+    tag.limit := limit(inner, count)
     require(tag.getWidth <= 60)
     for (port <- io.memory.Request) {
         port.valid := false.B
@@ -158,7 +164,12 @@ private[cute] class ScaleLoaderLegacy(unit: Int)(implicit p: Parameters) extends
     fragment.group := Mux(command.zero, inner, Mux(command.transpose, ret.outer, ret.inner))
     fragment.vertical := command.transpose
     fragment.packed := packed
-    fragment.count := Mux(command.zero, count, ret.count)
+    // Zero fill starts at a beat boundary and has no memory-line split.
+    // Resolve its end directly, without the address/fragment-length chain.
+    private val zeroEnd = Mux((inner >> offsetBits) === (innerCount >> offsetBits),
+        layout.low(innerCount, beat), beat.U)
+    fragment.count := Mux(command.zero, zeroEnd, ret.count)
+    fragment.limit := Mux(command.zero, zeroEnd, ret.limit)
     fragment.data := Mux(command.zero, 0.U, Mux(held, saved, resp.bits.ReseponseData))
     io.write.bits := layout.scatter(fragment, ret.lineBase)
     when (advance && last) { state := drain }
@@ -184,6 +195,7 @@ private[cute] class ScaleLoaderLegacy(unit: Int)(implicit p: Parameters) extends
             nextTag.inner := nextCol
             nextTag.offset := nextOffset(offsetBits - 1, 0)
             nextTag.count := nextCount(offsetBits, 0)
+            nextTag.limit := limit(nextCol, nextCount)
         }
     }
     when (first || io.write.valid) {
