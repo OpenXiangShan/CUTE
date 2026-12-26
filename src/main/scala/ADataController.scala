@@ -38,10 +38,11 @@ class ADataController(implicit p: Parameters) extends CuteModule {
         val DebugInfo = Input(new DebugInfoIO)
         val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
         val block = Flipped(Valid(new MmaBlock))
+        val sameTR = Input(Bool())
     })
 
     private val cfg = io.ConfigInfo
-    private val operand = new MmaOperand(io.block, io.block.bits.row, io.FromMatrixRegIO,
+    private val operand = new MmaOperand(io.block, io.block.bits.row, io.block.bits.newRow, io.sameTR, io.FromMatrixRegIO,
         io.scaleRead, io.VectorA, io.ComputeGo)
     cfg.MicroTaskReady := operand.idle
     cfg.MicroTaskEndValid := operand.done
@@ -50,28 +51,43 @@ class ADataController(implicit p: Parameters) extends CuteModule {
         cfg.MatrixRegTensor_M === 0.U || cfg.MatrixRegTensor_N === 0.U || cfg.MatrixRegTensor_K === 0.U)
 }
 
-/** Keep a stalled SRAM response and its end marker until the PE accepts both. */
-private[cute] class MmaOperand(block: ValidIO[MmaBlock], index: UInt, port: TrDataControlMatrixRegIO,
+/** A logical block always produces a token, even if its data is reused.
+  * A stalled return and a reused operand share the same holding register.
+  */
+private[cute] object MmaOperand {
+    def drive(out: DecoupledIO[UInt], bits: UInt, issue: Bool, fetch: Bool, sameTR: Bool): Unit = {
+        val returned = RegNext(issue, false.B)
+        val fresh = RegNext(fetch, false.B)
+        val stalled = RegInit(false.B)
+        val saved = RegEnable(bits, fresh && (sameTR || !out.ready))
+        out.valid := returned || stalled
+        out.bits := Mux(fresh, bits, saved)
+        stalled := out.valid && !out.ready
+    }
+}
+
+private[cute] class MmaOperand(block: ValidIO[MmaBlock], index: UInt, changed: Bool, sameTR: Bool,
+    port: TrDataControlMatrixRegIO,
     scale: Option[ValidIO[ScaleReadPosition]], vector: DecoupledIO[UInt], go: Bool)
     (implicit val p: Parameters) extends CUTEImplParameters {
     val idle = RegInit(true.B)
     val done = RegInit(false.B)
     val request = block.valid && go
-    port.BankAddr.valid := request
+    // The top gates the routed SRAM request with go after address selection.
+    port.BankAddr.valid := block.valid && (!sameTR || changed)
+    val fetch = port.BankAddr.valid && go
     port.BankAddr.bits.foreach(_ := index * ReduceGroupSize.U + block.bits.k)
     scale.foreach { read =>
-        read.valid := request
+        read.valid := fetch
         read.bits.row := index << log2Ceil(Matrix_MN)
         read.bits.k := block.bits.k
     }
     assert(go === vector.ready)
-    when (request) { assert(!idle && !done && port.BankAddr.ready) }
+    when (request) { assert(!idle && !done) }
+    when (fetch) { assert(port.BankAddr.ready) }
+    assert(port.Data.valid === RegNext(fetch, false.B))
     val last = RegEnable(block.bits.last, request)
-    val held = RegInit(false.B)
-    val data = RegEnable(port.Data.bits.asUInt, port.Data.valid && !go)
-    vector.valid := port.Data.valid || held
-    vector.bits := Mux(held, data, port.Data.bits.asUInt)
-    when (port.Data.valid || vector.fire) { held := !go }
+    MmaOperand.drive(vector, port.Data.bits.asUInt, request, fetch, sameTR)
 
     def control(start: Bool, endReady: Bool, empty: Bool): Unit = {
         when (idle && start) {
