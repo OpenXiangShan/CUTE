@@ -54,10 +54,13 @@ class TrMatrixRegReadPortRouter(implicit p: Parameters) extends CuteModule {
     for (regIdx <- 0 until TrMatrixRegCount) {
         val registerPort = io.registers(regIdx)
         val readers = selected.map(_(regIdx))
-        assert(PopCount(readers) <= 1.U,
-            "TR MatrixReg has one read port; readers must be excluded by task scheduling")
+        // At (0, 0) both clients own the same synchronous return.
+        when (readers.head && readers.last) {
+            assert(io.clients.head.BankAddr.bits === io.clients.last.BankAddr.bits,
+                "A shared TR read must address the same entry")
+        }
         registerPort.BankAddr.valid := readers.reduce(_ || _)
-        registerPort.BankAddr.bits := Mux1H(readers, io.clients.map(_.BankAddr.bits))
+        registerPort.BankAddr.bits := Mux(readers.head, io.clients.head.BankAddr.bits, io.clients.last.BankAddr.bits)
     }
     for ((client, requests) <- io.clients.zip(selected)) {
         val accepted = VecInit(requests.zip(io.registers).map { case (request, port) =>
@@ -700,6 +703,9 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     // Predecode K in the init cycle. A zero remainder means a full final group.
     // Sample the mask with the read, before coordinates advance to the next block.
     val compute = TaskCtrl.io.MTE_MicroTask_Config
+    val sameTR = RegEnable(ADC.io.MatrixRegId === BDC.io.MatrixRegId, RegNext(compute.MicroTaskValid, false.B))
+    ADC.io.sameTR := sameTR
+    BDC.io.sameTR := sameTR
     val tail = RegEnable(TaskCtrl.io.tailNibbles, compute.MicroTaskValid)
     val tailMask = RegEnable(VecInit((0 until 2 * ReduceWidthByte).map(i =>
         !tail.orR || i.U < tail)).asUInt, RegNext(compute.MicroTaskValid, false.B))
@@ -710,7 +716,6 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
     // Route before ComputeGo resolves, then gate both SRAM issue and return ownership.
     for (c <- trReaders.indices) {
         trReadRouter.io.clients(c) <> trReaders(c)
-        trReadRouter.io.clients(c).BankAddr.valid := block.valid
         for ((dest, data) <- trReaders(c).Data.bits.zip(trReadRouter.io.clients(c).Data.bits)) {
             dest := data & vectorMask
         }
@@ -745,7 +750,10 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
             reg.io.write.valid := owners.zip(scaleLoaders).map { case (owner, l) => owner && l.io.write.valid }.reduce(_ || _)
             reg.io.write.bits := Mux(owners.head, scaleLoaders.head.io.write.bits, scaleLoaders.last.io.write.bits)
             val hits = readHits.map(_(i))
-            val addr = Mux1H(hits, readers.map(_.bits))
+            when (hits.head && hits.last) {
+                assert(readers.head.bits === readers.last.bits, "A shared scale read must address the same entry")
+            }
+            val addr = Mux(hits.head, readers.head.bits, readers.last.bits)
             reg.io.read.valid := hits.reduce(_ || _)
             reg.io.read.bits.row := addr.row
             reg.io.read.bits.group := addr.k * count
@@ -766,12 +774,7 @@ class CUTEV2TopImp(outer: LazyCUTEV2Top) extends LazyModuleImp(outer) with CUTEI
             val shift = if (perRow == 1) 0.U else first(log2Ceil(perRow)-1, 0) << 3
             val lanes = Mux1H(response, regs.map(_.io.data))
             val bits = VecInit(lanes.map(v => (v >> shift) & scaleMask)).asUInt
-            val returned = response.asUInt.orR
-            val hold = RegEnable(bits, returned && !out.ready)
-            val held = RegInit(false.B)
-            when (returned || out.fire) { held := returned && !out.ready }
-            out.valid := returned || held
-            out.bits := Mux(held, hold, bits)
+            MmaOperand.drive(out, bits, readFire && active, readers(i).valid && active, sameTR)
         }
     }
 

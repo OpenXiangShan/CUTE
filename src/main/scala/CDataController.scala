@@ -160,6 +160,8 @@ class CDataController(implicit p: Parameters) extends CuteModule{
 class MmaBlock(implicit p: Parameters) extends CuteBundle {
     val row = UInt(log2Ceil(cuteParams.mmaMaxMNGroupsPerAxis).max(1).W)
     val column = UInt(log2Ceil(cuteParams.mmaMaxMNGroupsPerAxis).max(1).W)
+    val newRow = Bool()
+    val newColumn = Bool()
     val k = UInt(cuteParams.mmaKGroupCountWidth.W)
     val lastK = Bool()
     val last = Bool()
@@ -177,6 +179,12 @@ private[cute] class MmaCursor(start: Bool, lastRow: UInt, lastColumn: UInt, last
     val block = Wire(new MmaBlock)
     block.row := row
     block.column := column
+    // The first block of each K sweep needs both operands. A snake step
+    // changes just one coordinate. Keep these flags aligned across stalls.
+    private val newRow = Reg(Bool())
+    private val newColumn = Reg(Bool())
+    block.newRow := newRow
+    block.newColumn := newColumn
     block.k := k
     block.lastK := k === lastGroup
     block.last := sweepEnd && block.lastK
@@ -184,10 +192,14 @@ private[cute] class MmaCursor(start: Bool, lastRow: UInt, lastColumn: UInt, last
 
     def advance(fire: Bool): Unit = {
         when (start) {
+            newRow := true.B
+            newColumn := true.B
             row := 0.U
             column := 0.U
             k := 0.U
         }.elsewhen (fire) {
+            newRow := rowEnd
+            newColumn := !rowEnd || sweepEnd
             when (sweepEnd) {
                 row := 0.U
                 column := 0.U

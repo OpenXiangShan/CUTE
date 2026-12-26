@@ -38,10 +38,11 @@ class BDataController(implicit p: Parameters) extends CuteModule {
         val DebugInfo = Input(new DebugInfoIO)
         val MatrixRegId = Output(UInt(TrMatrixRegIdWidth.W))
         val block = Flipped(Valid(new MmaBlock))
+        val sameTR = Input(Bool())
     })
 
     private val cfg = io.ConfigInfo
-    private val operand = new MmaOperand(io.block, io.block.bits.column, io.FromMatrixRegIO,
+    private val operand = new MmaOperand(io.block, io.block.bits.column, io.block.bits.newColumn, io.sameTR, io.FromMatrixRegIO,
         io.scaleRead, io.VectorB, io.ComputeGo)
     cfg.MicroTaskReady := operand.idle
     cfg.MicroTaskEndValid := operand.done
