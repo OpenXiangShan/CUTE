@@ -425,6 +425,7 @@ private[cute] class TrXorArray(implicit p: Parameters) extends CuteModule {
     for (bank <- 0 until layout.banks) {
         val sram = Module(new SRAMTemplate(gen = UInt(4.W), set = layout.depth,
             way = 64, singlePort = true, latency = 1, hasMbist = false, hasSramCtl = false,
+            withClockGate = true,
             suffix = Some("cute_tr"))).suggestName(s"tr_bank_${bank}")
         val read = io.read(bank)
         val write = io.write(bank)
