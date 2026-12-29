@@ -296,7 +296,7 @@ final case class CuteProfile(
   isa: MatrixIsaParams = MatrixIsaParams(),
   cdc: CuteCDCParams = CuteCDCParams(),
   prefetch: Option[CutePrefetch] = None,
-  MsyncRegs: Int = 32,
+  MsyncRegs: Int = 8,
   channels: LoaderBridgeChannelConfig = CuteProfile.LegacyChannels,
   abBatchSchedule: ABBatchSchedule = ABBatchSchedule.Rotate(1),
   MMUAddrWidth: Int = 64,
