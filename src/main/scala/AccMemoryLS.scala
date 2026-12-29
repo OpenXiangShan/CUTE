@@ -637,18 +637,18 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
 
             when(Is_ZeroLoad)
             {
-                // Issue zero writes to every bank.
+                // Each bank has separate even and odd SRAMs. Both lanes share the grant.
+                require(AccMatrixRegBankNEntries % 2 == 0, "ZeroAcc requires paired bank entries")
                 HasScarhpadWrite := true.B
-                // Write one entry per bank each cycle for AccMatrixRegBankNEntries cycles.
-                val Max_ZeroLoad_Write_Times = AccMatrixRegBankNEntries
-                for (i <- 0 until AccMatrixRegNBanks)
-                {
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.BankAddr(i).bits := TotalLoadSize
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.BankAddr(i).valid := true.B
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.Data(i).bits := 0.U
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.Data(i).valid := true.B
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.ByteMask(i).bits := Fill(AccMatrixRegEntryByteSize, true.B)
-                    io.ToMatrixRegIO.WriteRequestToMatrixReg.ByteMask(i).valid := true.B
+                val zeroBeats = AccMatrixRegBankNEntries / 2
+                for (bank <- 0 until AccMatrixRegNBanks; lane <- 0 until 2) {
+                    val write = io.ToMatrixRegIO.WriteRequestToMatrixReg.WriteRequest(bank)(lane)
+                    write.BankAddr.bits := Cat(TotalLoadSize, lane.U(1.W))
+                    write.BankAddr.valid := true.B
+                    write.Data.bits := 0.U
+                    write.Data.valid := true.B
+                    write.ByteMask.bits := Fill(AccMatrixRegEntryByteSize, true.B)
+                    write.ByteMask.valid := true.B
                 }
 
                 when(io.ToMatrixRegIO.LoadReadWriteResponse(MatrixRegTaskType.WriteFromMemoryLoaderIndex) === true.B)
@@ -658,7 +658,7 @@ class AccMemoryLegacy(implicit p: Parameters) extends CuteModule with AccStorePa
                     {
                         printf("[AccMemory_Load<%d>]ZeroLoad, TotalLoadSize: %d\n",io.DebugInfo.DebugTimeStampe, TotalLoadSize)
                     }
-                    when(TotalLoadSize === (Max_ZeroLoad_Write_Times-1).U)
+                    when(TotalLoadSize === (zeroBeats - 1).U)
                     {
                         memoryload_state := s_load_end
                         if (YJPAccMemoryDebugEnable)
