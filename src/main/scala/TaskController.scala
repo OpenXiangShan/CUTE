@@ -1187,30 +1187,20 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
   }
 
   when(retireFire) {
-    val retireOH = slotOH(winHead)
-
-    for (i <- 0 until WinDepth) {
-      when(slots(i).valid) {
-        slots(i).waitCompleteMask := slots(i).waitCompleteMask & (~retireOH)(WinDepth - 1, 0)
-        slots(i).waitReadAMask := slots(i).waitReadAMask & (~retireOH)(WinDepth - 1, 0)
-        slots(i).waitReadBMask := slots(i).waitReadBMask & (~retireOH)(WinDepth - 1, 0)
-      }
-    }
-
     slots(winHead).valid := false.B
   }
 
+  val enqueueComplete = WireDefault(0.U(WinDepth.W))
+  val enqueueReadA = WireDefault(0.U(WinDepth.W))
+  val enqueueReadB = WireDefault(0.U(WinDepth.W))
   when(enqueueFire) {
-    val newSlot = WireInit(0.U.asTypeOf(new IssueWindowSlot))
+    val newSlot = slots(enqueueSlotIdx)
     val newPayload = WireInit(0.U.asTypeOf(new IssueWindowPayload))
     newSlot.valid := true.B
     newSlot.issued := false.B
     newSlot.completed := false.B
     newSlot.readADone := false.B
     newSlot.readBDone := false.B
-    newSlot.waitCompleteMask := 0.U
-    newSlot.waitReadAMask := 0.U
-    newSlot.waitReadBMask := 0.U
     newSlot.opKind := deqOpKind
     newPayload.ctrl := deqCtrl
     newPayload.access := access
@@ -1281,12 +1271,26 @@ class TaskController(implicit p: Parameters) extends BaseTaskController {
       depReadBBits(j) := live && (previous.readB & access.dst).orR
     }
 
-    newSlot.waitCompleteMask := depCompleteBits.asUInt
-    newSlot.waitReadAMask := depReadABits.asUInt
-    newSlot.waitReadBMask := depReadBBits.asUInt
-
-    slots(enqueueSlotIdx) := newSlot
+    enqueueComplete := depCompleteBits.asUInt
+    enqueueReadA := depReadABits.asUInt
+    enqueueReadB := depReadBBits.asUInt
     slotPayloads(enqueueSlotIdx) := newPayload
+  }
+
+  // Share one write enable across the three masks of each slot.
+  // Enqueue takes priority when a full window reuses the retiring head.
+  val retireOH = slotOH(winHead)
+  for (i <- 0 until WinDepth) {
+    val slot = slots(i)
+    val insert = enqueueFire && enqueueSlotIdx === i.U
+    val deps = slot.waitCompleteMask | slot.waitReadAMask | slot.waitReadBMask
+    val hit = (deps & retireOH).orR
+    val maskWrite = insert || (retireFire && slot.valid && hit)
+    when(maskWrite) {
+      slot.waitCompleteMask := Mux(insert, enqueueComplete, slot.waitCompleteMask & ~retireOH)
+      slot.waitReadAMask := Mux(insert, enqueueReadA, slot.waitReadAMask & ~retireOH)
+      slot.waitReadBMask := Mux(insert, enqueueReadB, slot.waitReadBMask & ~retireOH)
+    }
   }
 
   when(issueFire) {

@@ -78,6 +78,7 @@ class AccMatrixReg(scp_id: Int)(implicit p: Parameters) extends CuteModule {
             way = AccMatrixRegEntryByteSize,
             singlePort = true,
             latency = 1,
+            withClockGate = true,
             hasMbist = false,
             hasSramCtl = false,
             suffix = Some("cute_cmat")
@@ -88,6 +89,7 @@ class AccMatrixReg(scp_id: Int)(implicit p: Parameters) extends CuteModule {
             way = AccMatrixRegEntryByteSize,
             singlePort = true,
             latency = 1,
+            withClockGate = true,
             hasMbist = false,
             hasSramCtl = false,
             suffix = Some("cute_cmat")
