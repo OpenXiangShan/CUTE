@@ -245,7 +245,11 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
     private val memoryRows = Mux(command.transpose, command.columns, command.rows)
     private val rowBytes = TrElementWidth.rowBytes(Mux(command.transpose, command.rows, command.columns), command.widths)
 
+    private val lastBeat = offset +& outsideDataWidthByte.U >= rowBytes
+    private val tail = rowBytes(beatShift - 1, 0)
+
     class Group extends Bundle {
+        val last = Bool()
         val base = UInt((MMUAddrWidth - beatShift).W)
         val serial = UInt(countBits.W)
     }
@@ -254,6 +258,7 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
     private val metadata = Module(new Queue(new Group, 2, pipe = false))
     io.read.valid := state === issue && metadata.io.enq.ready
     metadata.io.enq.valid := state === issue && io.read.ready
+    metadata.io.enq.bits.last := lastBeat
     metadata.io.enq.bits.base := groupBase + (offset >> beatShift)
     metadata.io.enq.bits.serial := serial
     for ((port, i) <- io.read.bits.zipWithIndex) {
@@ -263,7 +268,7 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
     }
     when (io.read.fire) {
         serial := serial + PopCount(io.read.bits.map(_.valid))
-        when (offset +& outsideDataWidthByte.U === rowBytes) {
+        when (lastBeat) {
             offset := 0.U
             row := row + lanes.U
             groupBase := groupBase + (stride << log2Ceil(lanes))
@@ -288,11 +293,6 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
             "TR store exceeds the architectural register geometry")
         when (nonempty) {
             assert(newCommand.base(beatShift - 1, 0) === 0.U, "TR store requires a beat-aligned base")
-            // TODO(tr-store-tail): add masked L2 writes or a reviewed RMW path.
-            // The current CUTE/L2 Put path only accepts complete beats;
-            // never round up and overwrite bytes outside the requested tile.
-            assert(bytes(beatShift - 1, 0) === 0.U && bytes =/= 0.U,
-                "TR store requires each effective row to contain whole beats; partial stores are not implemented")
             when (newCommand.widths === Bundles.MSew.e4) {
                 assert(!Mux(newCommand.transpose, newCommand.rows(0), newCommand.columns(0)), "TR store does not support a partial e4 byte")
             }
@@ -318,11 +318,16 @@ private[cute] abstract class TrLineStorer(lanes: Int)(implicit p: Parameters) ex
         req.bits := 0.U.asTypeOf(req.bits)
     }
 
+    // All lanes in a group share the same column. Only pad the final beat.
+    private val partial = metadata.io.deq.bits.last && tail.orR
+    private val keep = VecInit((0 until outsideDataWidthByte).map(i => !partial || i.U < tail)).asUInt
+    private val dataMask = FillInterleaved(8, keep)
+
     protected def sendLine(i: Int, pending: Bool): Bool = {
         val req = io.memory.Request(i)
         req.valid := metadata.io.deq.valid && io.result.valid && pending
         req.bits.RequestAddr := (metadata.io.deq.bits.base + i.U * stride) << beatShift
-        req.bits.RequestData := io.result.bits(i).bits
+        req.bits.RequestData := io.result.bits(i).bits & dataMask
         req.bits.RequestSourceID := metadata.io.deq.bits.serial + i.U
         req.bits.RequestType_isWrite := true.B
         req.bits.RequestConherent := true.B

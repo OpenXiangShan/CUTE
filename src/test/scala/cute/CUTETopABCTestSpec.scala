@@ -683,17 +683,20 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
         val packedTransposeCases = if (tensorRows >= 128)
           Seq(1, 3, 2 * entryBytes + 1, 2 * tensorBytes).distinct.map(k => (true, 7, 128, k))
         else Seq.empty
-        val cases = normalCases ++ transposeCases ++ packedTransposeCases
+        val tailCases = Seq((false, 0, 2, 4), (true, 0, 2, 4), (true, 0, 65, 9),
+          (true, 1, 33, 7), (true, 2, 17, 3), (false, 7, 10, 30), (true, 7, 30, 10))
+        val cases = normalCases ++ transposeCases ++ packedTransposeCases ++ tailCases
         val schedules = mutable.Map.empty[(Boolean, Int, Int, Int), Seq[(Int, Int, BigInt)]]
         for ((transpose, width, rows, columns) <- cases; addressMode <- 0 until 3) {
           val elementBytes = if (width == 7) 1 else 1 << width
           val rowBytes = if (width == 7) columns / 2 else columns * elementBytes
           val outputRowBytes = if (transpose && width == 7) rows / 2 else if (transpose) rows * elementBytes else rowBytes
           val outputRows = if (transpose) columns else rows
+          val outputBeats = (outputRowBytes + beatBytes - 1) / beatBytes
           // Exercise long address carries and modulo wrapping at bit 64.
           // One effective row still permits an arbitrary, unaligned stride.
           val stride = if (outputRows == 1) BigInt(7) else addressMode match {
-            case 0 => BigInt(outputRowBytes + 64)
+            case 0 => BigInt(outputBeats * beatBytes + 64)
             case 1 => BigInt("7fffffff00ffffc0", 16)
             case 2 => (BigInt(1) << 48) + (BigInt(1) << 22) + 64
           }
@@ -705,7 +708,8 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
           val addressMask = (BigInt(1) << 64) - 1
           val expected = (for (row <- 0 until outputRows; offset <- 0 until outputRowBytes by beatBytes) yield {
             val data = packed((offset until offset + beatBytes).map { byte =>
-              if (transpose && width == 7) {
+              if (byte >= outputRowBytes) 0
+              else if (transpose && width == 7) {
                 def nibble(r: Int): Int = (sourceByte(r, row / 2) >> (4 * (row % 2))) & 15
                 nibble(2 * byte) | (nibble(2 * byte + 1) << 4)
               } else if (transpose) sourceByte(byte / elementBytes, row * elementBytes + byte % elementBytes)
@@ -723,7 +727,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
           dut.io.command.valid.poke(true.B)
           dut.clock.step()
           dut.io.command.valid.poke(false.B)
-          assert(expected.size == outputRows * (outputRowBytes / beatBytes), "test addresses overlap after wrapping")
+          assert(expected.size == outputRows * outputBeats, "test addresses overlap after wrapping")
           val schedule = mutable.ArrayBuffer.empty[(Int, Int, BigInt)]
           val seen = mutable.Set.empty[BigInt]
           val replies = mutable.ArrayBuffer.empty[BigInt]
@@ -785,7 +789,7 @@ class TrStorerBackendSpec extends AnyFlatSpec with ChiselScalatestTester {
           }
           dut.io.load.valid.poke(false.B)
           assert(seen.toSet == expected.keySet, "store did not emit the complete tile")
-          val expectedReads = ((outputRows + quota - 1) / quota) * (outputRowBytes / beatBytes)
+          val expectedReads = ((outputRows + quota - 1) / quota) * outputBeats
           assert(reads == expectedReads, s"SRAM read count $reads != $expectedReads")
           totalReads += reads
           totalWrites += seen.size

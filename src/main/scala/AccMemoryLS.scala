@@ -894,7 +894,11 @@ trait AccStorePath { this: CuteModule =>
         val blockCols = Tensor_MN / banks
         val rows = Mux(transpose, n, m)
         val cols = Mux(transpose, m, n)
-        val beats = cols >> log2Ceil(elements)
+        val fullBeats = cols >> log2Ceil(elements)
+        val tail = cols % elements.U
+        val beats = fullBeats +& tail.orR
+        val tailMask = VecInit((0 until elements).map(i => i.U < tail)).asUInt
+        val nonEmpty = rows.orR && cols.orR
         val countWidth = log2Ceil(Tensor_MN * Tensor_MN + 1)
 
         // Each lane walks every bank-sized group of rows in memory order.
@@ -940,7 +944,7 @@ trait AccStorePath { this: CuteModule =>
         val payload = Wire(Vec(banks, UInt(outsideDataWidth.W)))
         for (bank <- 0 until banks) {
             val (row, beat, phase) = cursors(if (legacy) 0 else bank)
-            demand(bank) := Mux(joint, jointReady, row < rows && space(bank))
+            demand(bank) := nonEmpty && Mux(joint, jointReady, row < rows && space(bank))
             readBank(bank) := working && demand(bank) && grant
             val returning = RegNext(readBank(bank), false.B)
             val activePhase = Mux(joint, cursors.head._3, phase)
@@ -976,9 +980,7 @@ trait AccStorePath { this: CuteModule =>
                 payload(bank) := VecInit(earlier :+ piece).asUInt
             }
         }
-        when(init) {
-            // TODO: Empty stores need an explicit completion path. Short rows need masked LLC writes.
-            assert(rows =/= 0.U && cols =/= 0.U && cols % elements.U === 0.U, "ACC store needs nonempty full beats")
+        when(init && nonEmpty) {
             assert(base % outsideDataWidthByte.U === 0.U, "Unaligned ACC store base")
             when(rows > 1.U) {
                 val bytes = cols * ResultWidthByte.U
@@ -999,7 +1001,9 @@ trait AccStorePath { this: CuteModule =>
             req.bits.RequestType_isWrite := true.B
             req.bits.UseAllocatedSourceID := legacy.B
             req.bits.RequestSourceID := storeSourceId(memory, lane, serial)
-            req.bits.RequestData := data
+            // HBL2 only supports full-line writes. Zero the unused elements of a partial beat.
+            val keep = Mux(colBeat === fullBeats, tailMask, Fill(elements, true.B))
+            req.bits.RequestData := data & FillInterleaved(ResultWidth, keep)
             req.bits.RequestMask := Fill(MMUMaskWidth, true.B)
             req.bits.IsTranspose := false.B
             req.bits.MatrixPrefetchTag.foreach(_ := 0.U)

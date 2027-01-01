@@ -228,7 +228,7 @@ private[cute] class ScaleLoaderLegacy(unit: Int)(implicit p: Parameters) extends
 }
 
 /** SS0L uses complete puts. The caller owns the padding of each strided row
-  * or of the final beat of a compact image. Transposed rows use whole beats.
+  * or of the final beat of a compact image in either orientation.
   */
 private[cute] class ScaleStorerLegacy(implicit p: Parameters) extends CuteModule {
     private val layout = new ScaleXorLayout
@@ -241,7 +241,8 @@ private[cute] class ScaleStorerLegacy(implicit p: Parameters) extends CuteModule
     })
     private val input = io.control.command
     private val walk = new ScaleWalk(input.fire, input.bits)
-    import walk.{address, advance, beat, command, compact, count, groups, inner, last, offset, offsetBits, outer, packed}
+    import walk.{address, advance, beat, command, count, groups, inner, innerCount, last, offset, offsetBits, outer, packed}
+    private val compact = command.stride === innerCount
     private val idle :: run :: drain :: finish :: Nil = Enum(4)
     private val state = RegInit(idle)
     private val serialBits = log2Ceil(Tensor_MN * groups + 1)
@@ -259,12 +260,9 @@ private[cute] class ScaleStorerLegacy(implicit p: Parameters) extends CuteModule
             assert(c.base(offsetBits - 1, 0) === 0.U, "SS0 requires an aligned base")
             val bytes = Mux(c.transpose, c.rows, c.groups)
             val rows = Mux(c.transpose, c.groups, c.rows)
-            when (c.transpose) {
-                assert(bytes % beat.U === 0.U && c.stride % beat.U === 0.U, "Transposed SS0 requires complete beats and aligned stride")
-            }
             when (rows > 1.U) {
                 val aligned = c.stride % beat.U === 0.U && c.stride >= bytes
-                assert(aligned || (!c.transpose && c.stride === bytes), "Unsupported SS0 stride")
+                assert(aligned || c.stride === bytes, "Unsupported SS0 stride")
             }
         }
         state := Mux(nonempty, run, finish)
@@ -302,8 +300,10 @@ private[cute] class ScaleStorerLegacy(implicit p: Parameters) extends CuteModule
     private val buffered = RegInit(false.B)
     advance := state === run && ready
     io.read.valid := advance
-    io.read.bits.row := Mux(command.transpose, inner, outer)
-    io.read.bits.group := Mux(command.transpose, outer, (inner >> offsetBits) << offsetBits)
+    // Read the aligned register fragment even when a compact row straddles two puts.
+    private val fragmentBase = (inner >> offsetBits) << offsetBits
+    io.read.bits.row := Mux(command.transpose, fragmentBase, outer)
+    io.read.bits.group := Mux(command.transpose, outer, fragmentBase)
     io.read.bits.vertical := command.transpose
     private val returning = RegNext(advance, false.B)
     private val aligned = layout.gather(io.read, io.data, packed, inner - offset)
