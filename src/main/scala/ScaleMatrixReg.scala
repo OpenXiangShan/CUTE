@@ -53,17 +53,20 @@ private[cute] final class ScaleXorLayout(implicit val p: Parameters) extends CUT
     def delta(r: Int, c: Int): Int =
         (if (banks == 1) 0 else Integer.reverse(r) >>> (32 - log2Ceil(banks))) ^ c
 
-    // Align once per loader. A byte at logical coordinate i comes from
-    // (lineBase + i) mod beat, even for a split or out-of-order response.
-    def scatter(pos: ScaleFragment, lineBase: UInt): Vec[ScaleBankWrite] = {
-        val data = pos.data.asTypeOf(Vec(beat, UInt(8.W)))
-        val bytes = (0 until log2Ceil(beat) by 2).foldLeft[Seq[UInt]](data) { (stage, lo) =>
+    private def rotate(data: Seq[UInt], amount: UInt): Seq[UInt] =
+        (0 until log2Ceil(beat) by 2).foldLeft[Seq[UInt]](data) { (stage, lo) =>
             val hi = (lo + 1) min (log2Ceil(beat) - 1)
-            val sel = UIntToOH(lineBase(hi, lo))
+            val sel = UIntToOH(amount(hi, lo))
             stage.indices.map { i =>
                 Mux1H(sel, sel.asBools.indices.map(j => stage((i + (j << lo)) % beat)))
             }
         }
+
+    // Align once per loader. A byte at logical coordinate i comes from
+    // (lineBase + i) mod beat, even for a split or out-of-order response.
+    def scatter(pos: ScaleFragment, lineBase: UInt): Vec[ScaleBankWrite] = {
+        val data = pos.data.asTypeOf(Vec(beat, UInt(8.W)))
+        val bytes = rotate(data, lineBase)
         val start = Mux(pos.vertical, low(pos.row, height), low(pos.group, width))
         val end = pos.limit
         val wordIndex = wordRow(pos.row)
@@ -133,15 +136,18 @@ private[cute] final class ScaleXorLayout(implicit val p: Parameters) extends CUT
             row.indices.map(i => bytes(low(amount + i.U, lineWidth)))
         }
 
-        VecInit((0 until beat).map { i =>
+        val column = (0 until beat).map { i =>
             val index = laneBase | ((i % wordRows) * wordCols).U
-            val column = ordered(delta(i / wordRows, 0))
-            val vertical = if (wordCols == 1 && wordRows <= beat) column(i % wordRows)
-                else column(low(index, wordBytes))
+            val word = ordered(delta(i / wordRows, 0))
+            if (wordCols == 1 && wordRows <= beat) word(i % wordRows)
+            else word(low(index, wordBytes))
+        }
+        val vertical = rotate(column, RegEnable(low(displacement, beat), advance))
+        VecInit((0 until beat).map { i =>
             val rectangle = if (wordCols == 1 && wordRows == rowsPerBeat) ordered(i % lineWidth)(i / lineWidth)
                 else horizontal(i)
             val normal = Mux(packed, rectangle, rotated(i % lineWidth))
-            Mux(pos.vertical, vertical, normal)
+            Mux(pos.vertical, vertical(i), normal)
         }).asUInt
     }
 }

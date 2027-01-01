@@ -157,6 +157,8 @@ class ScaleMemorySpec extends AnyFlatSpec with ChiselScalatestTester {
           store(71, g, g, false)
           store(71, g, beat * 2, false)
           store(beat, g, beat, true)
+          store(71, g, 71, true)
+          store(beat - 1, g, beat, true)
         }
         store(0, groups, 0, false)
         store(rows, 0, 0, true)
